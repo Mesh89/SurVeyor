@@ -443,6 +443,39 @@ bool find_insertion_from_cluster_pair(std::shared_ptr<insertion_cluster_t> r_clu
                 r_cluster, l_cluster, mateseqs, matequals, aligner, aligner_to_base, stats, extra, true);
         }
     }
+    if (rga_route) {
+        // The de novo graph can recover a second allele or sequence that differs from the template copy.
+        // The extra insertion gate keeps unsupported contigs out.
+        std::string dn_junction;
+        std::vector<std::string> dn_contigs;
+        std::vector<assembly_read_t> dn_reads;
+        std::shared_ptr<sv_t> dn_ins = detect_de_novo_insertion(contig_name, contigs, r_cluster, l_cluster, mateseqs, matequals, failed_no_seq, failed_cycle, failed_too_many_reads,
+            aligner_to_base, harsh_aligner, config, stats, hp_tail_quality_model, flank_bam, dn_junction, dn_contigs, dn_reads);
+        dn_ins = confirmed_de_novo_insertion(contig_name, dn_ins, dn_junction, dn_contigs, dn_reads, r_cluster, l_cluster, mateseqs, matequals, aligner_to_base, stats);
+        bool dn_complete = dn_ins != NULL && !dn_ins->incomplete_ins_seq();
+        bool rga_ins_complete = insertion != NULL && !insertion->incomplete_ins_seq();
+        bool rga_complete = rga_ins_complete &&
+            std::all_of(corrected_consensus_sequence.begin(), corrected_consensus_sequence.end(), junction_canonical_base);
+
+        std::vector<std::shared_ptr<sv_t>> d_found, d_extra;
+        auto build_de_novo_records = [&]() {
+            if (!d_found.empty()) return;
+            add_de_novo_contig_insertions(contig_name, dn_junction, true, dn_contigs, dn_reads, r_cluster, l_cluster, mateseqs, matequals, aligner, aligner_to_base, stats, d_extra);
+            d_found.push_back(dn_ins);
+            add_alternatives(dn_junction, nullptr, d_found);
+        };
+        auto replace_with_de_novo = [&]() {
+            build_de_novo_records();
+            found = d_found;
+            extra = d_extra;
+            return true;
+        };
+
+        // Prefer a read-confirmed de novo insertion when the reference-guided assembly gives no complete insertion.
+        if (dn_complete && !rga_ins_complete) return replace_with_de_novo();
+        add_de_novo_contig_insertions(contig_name, rga_complete ? corrected_consensus_sequence : std::string(), rga_complete, dn_contigs, dn_reads,
+            r_cluster, l_cluster, mateseqs, matequals, aligner, aligner_to_base, stats, extra, true);
+    }
     return success;
 }
 
