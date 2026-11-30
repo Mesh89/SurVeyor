@@ -45,11 +45,13 @@ chr_seqs_map_t contigs;
 std::ofstream assembly_failed_no_seq, assembly_failed_cycle_writer, assembly_failed_too_many_reads_writer;
 
 std::vector<std::shared_ptr<sv_t>> insertions;
+std::unordered_set<sv_t*> clip_only_insertions;
 
 const double BASE_ACCEPTANCE_THRESHOLD = 0.95;
 
 struct pair_eval_t {
     bool success = false;
+    bool clip_only = false;
     std::vector<std::shared_ptr<sv_t>> found, extra;
     std::ostringstream failed_no_seq, failed_cycle, failed_too_many_reads;
 };
@@ -59,6 +61,9 @@ void commit_pair_eval(pair_eval_t& eval) {
     {
         std::lock_guard<std::mutex> lock(mtx);
         insertions.insert(insertions.end(), eval.found.begin(), eval.found.end());
+        if (eval.clip_only) {
+            for (const auto& insertion : eval.found) clip_only_insertions.insert(insertion.get());
+        }
     }
     {
         std::lock_guard<std::mutex> lock(failed_assembly_mtx);
@@ -74,9 +79,15 @@ struct cc_v_distance_t {
 
     cc_v_distance_t(std::shared_ptr<insertion_cluster_t> c1, std::shared_ptr<insertion_cluster_t> c2, int distance) : c1(c1), c2(c2), distance(distance) {}
 };
-bool operator < (const cc_v_distance_t& ccd1, const cc_v_distance_t& ccd2) { // reverse op for priority queue
-    return ccd1.distance < ccd2.distance;
+bool compare_cluster_pairs(const cc_v_distance_t& ccd1, const cc_v_distance_t& ccd2) {
+    bool clip_only1 = ccd1.c1->clip_only || ccd1.c2->clip_only;
+    bool clip_only2 = ccd2.c1->clip_only || ccd2.c2->clip_only;
+    // Give stable-read pairs first use of their clusters.
+    if (clip_only1 != clip_only2) return !clip_only1;
+    return ccd1.distance > ccd2.distance;
 }
+
+const int JUNCTION_SPAN = 20;
 
 // A complete de novo insertion is reported only where the reads of its assembly and the reference confirm its junction.
 // - Spanned: at every position of the inserted sequence, breakpoints included, some read should agree with the junction for
@@ -88,12 +99,16 @@ bool operator < (const cc_v_distance_t& ccd1, const cc_v_distance_t& ccd2) { // 
 //   insertion can have its end aligned to the reference as if it were the flank.
 struct junction_confirmation_t {
     int weak_pos = -1;
+    bool located = false;
+    int min_margin = 0;
     bool left_anchored = true, right_anchored = true;
     bool confirmed() const { return weak_pos < 0 && left_anchored && right_anchored; }
+    // Clipped reads can end inside a long insertion and leave a short-overlap join unchallenged.
+    bool spanned() const { return located && min_margin >= JUNCTION_SPAN && left_anchored && right_anchored; }
 };
 
 junction_confirmation_t confirm_complete_junction(const std::string& junction, std::shared_ptr<sv_t> ins, const std::vector<assembly_read_t>& reads) {
-    const int JUNCTION_SPAN = 20, MIN_CONTRADICTING = 2, MIN_ANCHOR_SCORE = 50, MIN_OVERLAP = 30, MIN_QUAL = 20;
+    const int MIN_CONTRADICTING = 2, MIN_ANCHOR_SCORE = 50, MIN_OVERLAP = 30, MIN_QUAL = 20;
     junction_confirmation_t result;
     size_t ins_pos = junction.find(ins->ins_seq);
     if (ins_pos == std::string::npos) return result;
@@ -140,7 +155,9 @@ junction_confirmation_t confirm_complete_junction(const std::string& junction, s
     for (int pos = ins_begin; pos <= ins_end; pos++) {
         if (margin[pos] < margin[weakest]) weakest = pos;
     }
-    if (margin[weakest] < JUNCTION_SPAN) {
+    result.located = true;
+    result.min_margin = margin[weakest];
+    if (result.min_margin < JUNCTION_SPAN) {
         std::set<int> contradicting;
         for (const auto& divergence : divergences) {
             if (std::abs(divergence.first-weakest) <= 20) contradicting.insert(divergence.second);
@@ -198,6 +215,13 @@ struct junction_support_t {
     int pref, anti, pref_clean, anti_clean;
 };
 
+bool has_assembly_anchors(const std::shared_ptr<sv_t>& ins) {
+    for (const auto& anchor : {ins->left_anchor_aln, ins->right_anchor_aln}) {
+        if (!anchor || anchor->best_score < 50 || anchor->seq_len < 50 || anchor->end-anchor->start+1 < 50) return false;
+    }
+    return true;
+}
+
 // Insertions from assembled contigs that the primary does not use: a second allele, or the only complete allele.
 // A contig is tried as assembled and after read correction. Its insertion is kept when both reference anchors are at least
 // 50 bp, the reads of the assembly confirm its junction (confirm_complete_junction),
@@ -214,7 +238,7 @@ void add_de_novo_contig_insertions(std::string& contig_name, const std::string& 
                    std::shared_ptr<insertion_cluster_t> r_cluster, std::shared_ptr<insertion_cluster_t> l_cluster,
                    std::unordered_map<std::string, std::string>& mateseqs, std::unordered_map<std::string, std::string>& matequals,
                    StripedSmithWaterman::Aligner& aligner, StripedSmithWaterman::Aligner& aligner_to_base,
-                   stats_t& stats, std::vector<std::shared_ptr<sv_t>>& extra, bool gated = false, std::vector<junction_support_t>* support = nullptr) {
+                   stats_t& stats, std::vector<std::shared_ptr<sv_t>>& extra, bool gated = false, std::vector<junction_support_t>* support = nullptr, bool strict_span = false) {
     auto canonical = [](const std::string& seq) { return !seq.empty() && std::all_of(seq.begin(), seq.end(), junction_canonical_base); };
     if (complete_primary && !canonical(primary_junction)) return;
     std::vector<std::string> junctions;
@@ -255,10 +279,9 @@ void add_de_novo_contig_insertions(std::string& contig_name, const std::string& 
         if (!examined.insert(junction).second) return false;
         std::shared_ptr<sv_t> candidate = detect_de_novo_insertion_from_junction(contig_name, contigs, junction, r_cluster, l_cluster, mateseqs, matequals, aligner_to_base, config, stats);
         if (candidate == NULL || candidate->incomplete_ins_seq() || candidate->svlen() < 50) return false;
-        for (const auto& anchor : {candidate->left_anchor_aln, candidate->right_anchor_aln}) {
-            if (!anchor || anchor->best_score < 50 || anchor->seq_len < 50 || anchor->end-anchor->start+1 < 50) return false;
-        }
-        if (!confirm_complete_junction(junction, candidate, assembly_reads).confirmed()) return false;
+        if (!has_assembly_anchors(candidate)) return false;
+        junction_confirmation_t confirmation = confirm_complete_junction(junction, candidate, assembly_reads);
+        if (!confirmation.confirmed() || (strict_span && !confirmation.spanned())) return false;
         size_t ins_pos = junction.find(candidate->ins_seq);
         bool located = ins_pos != std::string::npos;
         int ins_begin = located ? ins_pos : 0, ins_end = ins_begin+candidate->ins_seq.length();
@@ -343,6 +366,7 @@ bool find_insertion_from_cluster_pair(std::shared_ptr<insertion_cluster_t> r_clu
         regions.push_back(get_candidate_region(subcluster, m_contig_name, contig_map.get_id(m_contig_name), contigs.get_len(m_contig_name), stats.max_is, config.max_trans_size));
     }
 
+    bool clip_only_pair = r_cluster->clip_only || l_cluster->clip_only;
     std::string primary_junction_seq;
     std::vector<std::string> selected_contigs;
     std::vector<assembly_read_t> assembly_reads;
@@ -359,14 +383,23 @@ bool find_insertion_from_cluster_pair(std::shared_ptr<insertion_cluster_t> r_clu
                 candidate = detect_de_novo_insertion_from_junction(contig_name, contigs, alternative.seq, r_cluster, l_cluster, mateseqs, matequals, aligner_to_base, config, stats);
             }
             if (candidate != NULL && alternative.tail && candidate->incomplete_ins_seq()) candidate = NULL;
+            if (candidate != NULL && clip_only_pair && (candidate->incomplete_ins_seq() || !has_assembly_anchors(candidate) ||
+                !confirm_complete_junction(alternative.seq, candidate, assembly_reads).spanned())) continue;
             if (candidate != NULL) append_distinct_insertion_candidate(out, candidate, contigs.get_seq(contig_name));
         }
     };
-    if (regions.empty()) {
+    // Clip-only pairs have stable reads on one side. Assemble them de novo and require complete insertions with
+    // both anchors at least 50 bp long and a read spanning every inserted position.
+    if (regions.empty() || clip_only_pair) {
 		std::shared_ptr<sv_t> ins = detect_de_novo_insertion(contig_name, contigs, r_cluster, l_cluster, mateseqs, matequals, failed_no_seq, failed_cycle, failed_too_many_reads,
 				aligner_to_base, harsh_aligner, config, stats, hp_tail_quality_model, flank_bam, primary_junction_seq, selected_contigs, assembly_reads);
 		ins = confirmed_de_novo_insertion(contig_name, ins, primary_junction_seq, selected_contigs, assembly_reads, r_cluster, l_cluster, mateseqs, matequals, aligner_to_base, stats);
-		add_de_novo_contig_insertions(contig_name, primary_junction_seq, ins != NULL && !ins->incomplete_ins_seq(), selected_contigs, assembly_reads, r_cluster, l_cluster, mateseqs, matequals, aligner, aligner_to_base, stats, extra);
+		if (clip_only_pair && (ins == NULL || ins->incomplete_ins_seq() || !has_assembly_anchors(ins) ||
+				!confirm_complete_junction(primary_junction_seq, ins, assembly_reads).spanned())) {
+			ins = NULL;
+			primary_junction_seq.clear();
+		}
+		add_de_novo_contig_insertions(contig_name, primary_junction_seq, ins != NULL && !ins->incomplete_ins_seq(), selected_contigs, assembly_reads, r_cluster, l_cluster, mateseqs, matequals, aligner, aligner_to_base, stats, extra, false, nullptr, clip_only_pair);
                 
         if (ins != NULL) {
             found.push_back(ins);
@@ -946,6 +979,7 @@ void find_insertions(int id, int contig_id, int comp_id, std::vector<cc_v_distan
             if (c1->cluster->used || c2->cluster->used) continue;
 
             pair_eval_t eval;
+            eval.clip_only = c1->clip_only || c2->clip_only;
             spec_thread_pool->push([&](int id) {
                 eval.success = find_insertion_from_cluster_pair(c1, c2, contig_id, hdr, *mateseqs.get(), *matequals.get(), aligner, permissive_aligner, aligner_to_base, harsh_aligner, stats, eval.found, eval.extra, eval.failed_no_seq, eval.failed_cycle, eval.failed_too_many_reads, flank_bam_pool.get_bam_reader(id));
             }).get();
@@ -966,6 +1000,7 @@ void find_insertions(int id, int contig_id, int comp_id, std::vector<cc_v_distan
                 cc_v_distance_t& cc_v_distance = cc_v_distances[i];
                 if (cc_v_distance.c1->cluster->used || cc_v_distance.c2->cluster->used) continue;
                 evals[i].reset(new pair_eval_t());
+                evals[i]->clip_only = cc_v_distance.c1->clip_only || cc_v_distance.c2->clip_only;
                 // Reserve the queue entry before submitting so every task is tracked if allocation fails.
                 in_flight.emplace_back(i, std::future<void>());
                 in_flight.back().second = spec_thread_pool->push([&, i](int id) {
@@ -1038,14 +1073,85 @@ void prefetch_bam_contig(open_samFile_t* reader, const std::string& contig_name,
 #endif
 }
 
+const int CLIP_PAIR_DIST = 50, CLIP_PAIR_MIN_READS = 3, CLIP_PAIR_MIN_CLIP = 20, CLIP_PAIR_SAME_BP = 5;
+
+bool clip_pair_qualifies(const std::shared_ptr<consensus_t>& consensus) {
+    return consensus && consensus->reads() >= CLIP_PAIR_MIN_READS && consensus->clip_len >= CLIP_PAIR_MIN_CLIP;
+}
+
+void add_clip_only_clusters(const std::vector<std::shared_ptr<consensus_t>>& consensuses, const std::vector<std::shared_ptr<consensus_t>>& opposite,
+                            const std::unordered_set<consensus_t*>& selected, std::vector<std::shared_ptr<insertion_cluster_t>>& clip_clusters) {
+    auto partner = opposite.begin();
+    auto first_nearby = consensuses.begin();
+    for (auto it = consensuses.begin(); it != consensuses.end(); ++it) {
+        const auto& consensus = *it;
+        if (!clip_pair_qualifies(consensus) || selected.count(consensus.get())) continue;
+
+        // Find the first qualifying, attached consensus within reach on the other side.
+        hts_pos_t breakpoint = consensus->breakpoint;
+        while (partner != opposite.end()) {
+            if ((*partner)->breakpoint >= breakpoint-CLIP_PAIR_DIST && clip_pair_qualifies(*partner) && selected.count(partner->get())) break;
+            ++partner;
+        }
+        if (partner == opposite.end()) break;
+        if ((*partner)->breakpoint > breakpoint+CLIP_PAIR_DIST) continue;
+
+        // At the same breakpoint, prefer an attached consensus, then more reads, then the first consensus.
+        while ((*first_nearby)->breakpoint < breakpoint-CLIP_PAIR_SAME_BP) ++first_nearby;
+        bool redundant = false;
+        for (auto nearby = first_nearby; nearby != consensuses.end() && (*nearby)->breakpoint <= breakpoint+CLIP_PAIR_SAME_BP; ++nearby) {
+            const auto& neighbor = *nearby;
+            if (!clip_pair_qualifies(neighbor)) continue;
+            if (selected.count(neighbor.get()) || neighbor->reads() > consensus->reads() ||
+                (neighbor->reads() == consensus->reads() && nearby < it)) {
+                redundant = true;
+                break;
+            }
+        }
+        if (redundant) continue;
+
+        auto cluster = std::make_shared<cluster_t>();
+        cluster->la_start = cluster->la_end = breakpoint;
+        cluster->la_rev = cluster->ra_rev = consensus->left_clipped;
+        cluster->count = 0;
+        auto clip_cluster = std::make_shared<insertion_cluster_t>(cluster);
+        clip_cluster->add_clip_cluster(consensus);
+        clip_cluster->clip_only = true;
+        clip_clusters.push_back(clip_cluster);
+    }
+}
+
+void add_clip_only_pairs(const std::vector<std::shared_ptr<insertion_cluster_t>>& clip_clusters,
+                         const std::vector<std::shared_ptr<insertion_cluster_t>>& stable_clusters, std::vector<cc_v_distance_t>& pairs) {
+    if (clip_clusters.empty()) return;
+    std::multimap<hts_pos_t, std::shared_ptr<insertion_cluster_t>> stable_by_breakpoint;
+    for (const auto& stable_cluster : stable_clusters) {
+        if (clip_pair_qualifies(stable_cluster->clip_consensus)) {
+            stable_by_breakpoint.emplace(stable_cluster->clip_consensus->breakpoint, stable_cluster);
+        }
+    }
+    for (const auto& clip_cluster : clip_clusters) {
+        hts_pos_t breakpoint = clip_cluster->clip_consensus->breakpoint;
+        auto begin = stable_by_breakpoint.lower_bound(breakpoint-CLIP_PAIR_DIST);
+        auto end = stable_by_breakpoint.upper_bound(breakpoint+CLIP_PAIR_DIST);
+        for (auto it = begin; it != end; ++it) {
+            const auto& stable_cluster = it->second;
+            int distance = clip_cluster->size()*stable_cluster->size();
+            if (clip_cluster->cluster->la_rev) pairs.emplace_back(stable_cluster, clip_cluster, distance);
+            else pairs.emplace_back(clip_cluster, stable_cluster, distance);
+        }
+    }
+}
+
 void find_contig_insertions(int contig_id, ctpl::thread_pool& thread_pool, std::vector<std::future<void> >& futures, bam_pool_t& flank_bam_pool, open_samFile_t* prefetch_reader) {
 
     std::string r_dc_fname = workdir + "/workspace/fwd-stable/" + std::to_string(contig_id) + ".noremap.bam";
     std::string l_dc_fname = workdir + "/workspace/rev-stable/" + std::to_string(contig_id) + ".noremap.bam";
-    if (!file_exists(r_dc_fname) || !file_exists(l_dc_fname)) return;
-
-    open_samFile_t* r_dc_file = new open_samFile_t(r_dc_fname.c_str(), true);
-    open_samFile_t* l_dc_file = new open_samFile_t(l_dc_fname.c_str(), true);
+    // The categorizer creates a directional BAM only when that side has stable reads.
+    std::unique_ptr<open_samFile_t> r_dc_file, l_dc_file;
+    if (file_exists(r_dc_fname)) r_dc_file.reset(new open_samFile_t(r_dc_fname.c_str(), true));
+    if (file_exists(l_dc_fname)) l_dc_file.reset(new open_samFile_t(l_dc_fname.c_str(), true));
+    if (!r_dc_file && !l_dc_file) return;
 
     std::string clip_consensus_fname = workdir + "/workspace/consensuses/" + std::to_string(contig_id) + ".txt";
     std::vector<std::shared_ptr<consensus_t>> rc_consensuses, lc_consensuses;
@@ -1078,8 +1184,9 @@ void find_contig_insertions(int contig_id, ctpl::thread_pool& thread_pool, std::
         }
     }
 
-	std::vector<std::shared_ptr<insertion_cluster_t>> r_clusters = cluster_reads(r_dc_file, contig_id);
-	std::vector<std::shared_ptr<insertion_cluster_t>> l_clusters = cluster_reads(l_dc_file, contig_id);
+	std::vector<std::shared_ptr<insertion_cluster_t>> r_clusters, l_clusters;
+	if (r_dc_file) r_clusters = cluster_reads(r_dc_file.get(), contig_id);
+	if (l_dc_file) l_clusters = cluster_reads(l_dc_file.get(), contig_id);
 
     {
         std::unordered_set<std::string> retained_mate_names;
@@ -1099,7 +1206,27 @@ void find_contig_insertions(int contig_id, ctpl::thread_pool& thread_pool, std::
     }
 
 	std::string clipped_fname = workdir + "/workspace/sr/" + std::to_string(contig_id) + ".bam";
-	add_semi_mapped_pairs(clipped_fname, contig_id, r_clusters, l_clusters);
+
+    // A breakpoint may lack stable reads when mates map to a nearby copy on the same strand or at an unexpected
+    // distance, map below the stable threshold, or span a short insertion. Its clip consensus can stand in for the
+    // missing cluster. Pair it with a stable-read cluster. The split-read path handles pairs of clip consensuses.
+    std::vector<std::shared_ptr<insertion_cluster_t>> r_clip_clusters, l_clip_clusters;
+    {
+        std::unordered_set<consensus_t*> selected;
+        for (const auto* clusters : {&r_clusters, &l_clusters}) {
+            for (const auto& cluster : *clusters) {
+                if (cluster->clip_consensus) selected.insert(cluster->clip_consensus.get());
+            }
+        }
+        add_clip_only_clusters(rc_consensuses, lc_consensuses, selected, r_clip_clusters);
+        add_clip_only_clusters(lc_consensuses, rc_consensuses, selected, l_clip_clusters);
+
+        // Give stable-read clusters first use of semi-mapped reads.
+        auto r_all_clusters = r_clusters, l_all_clusters = l_clusters;
+        r_all_clusters.insert(r_all_clusters.end(), r_clip_clusters.begin(), r_clip_clusters.end());
+        l_all_clusters.insert(l_all_clusters.end(), l_clip_clusters.begin(), l_clip_clusters.end());
+        add_semi_mapped_pairs(clipped_fname, contig_id, r_all_clusters, l_all_clusters);
+    }
 
     auto mateseqs = std::make_shared<std::unordered_map<std::string, std::string> >();
     auto matequals = std::make_shared<std::unordered_map<std::string, std::string> >();
@@ -1126,9 +1253,9 @@ void find_contig_insertions(int contig_id, ctpl::thread_pool& thread_pool, std::
             pq.push_back(cc_v_distance_t(r_cluster, l_cluster, r_cluster->size()*l_cluster->size()));
         }
     }
-    std::sort(pq.begin(), pq.end(), [](const cc_v_distance_t& ccd1, const cc_v_distance_t& ccd2) {
-        return ccd1.distance > ccd2.distance;
-    });
+    add_clip_only_pairs(r_clip_clusters, l_clusters, pq);
+    add_clip_only_pairs(l_clip_clusters, r_clusters, pq);
+    std::sort(pq.begin(), pq.end(), compare_cluster_pairs);
 
     std::unordered_set<std::string> retained_read_names;
     for (std::shared_ptr<insertion_cluster_t> c : r_clusters) {
@@ -1182,6 +1309,13 @@ void find_contig_insertions(int contig_id, ctpl::thread_pool& thread_pool, std::
         observed_pos_in_pq_for_clusters[c1].push_back(curr_idx);
         observed_pos_in_pq_for_clusters[c2].push_back(curr_idx);
     }
+    // The scheduled pairs release their clusters' reads. Release unpaired clusters here.
+    for (const auto* clusters : {&r_clusters, &l_clusters, &r_clip_clusters, &l_clip_clusters}) {
+        for (const auto& cluster : *clusters) {
+            if (!observed_pos_in_pq_for_clusters.count(cluster)) cluster->deallocate_reads();
+        }
+    }
+    if (pq.empty()) return;
 
     // find connected components
     std::vector<int> dfs_labels(pq.size(), -1);
@@ -1201,16 +1335,14 @@ void find_contig_insertions(int contig_id, ctpl::thread_pool& thread_pool, std::
     }
     pq.clear();
 
-    bam_hdr_t* header = bam_hdr_dup(l_dc_file->header);
+    bam_hdr_t* header = bam_hdr_dup((l_dc_file ? l_dc_file : r_dc_file)->header);
     prefetch_bam_contig(prefetch_reader, contig_map.get_name(contig_id), flank_bam_pool.bam_fname);
 
     int MIN_COMP_SIZE = 1000;
     std::vector<std::vector<cc_v_distance_t> > batches(1);
     for (int comp_id = 0; comp_id < cc_v_distances_components.size(); comp_id++) {
         std::vector<cc_v_distance_t>& cc_v_distances_component = cc_v_distances_components[comp_id];
-        std::sort(cc_v_distances_component.begin(), cc_v_distances_component.end(), [](const cc_v_distance_t& ccd1, const cc_v_distance_t& ccd2) {
-            return ccd1.distance > ccd2.distance;
-        });
+        std::sort(cc_v_distances_component.begin(), cc_v_distances_component.end(), compare_cluster_pairs);
 
         std::vector<cc_v_distance_t>& curr_batch = batches.back();
         curr_batch.insert(curr_batch.end(), cc_v_distances_component.begin(), cc_v_distances_component.end());
@@ -1222,8 +1354,6 @@ void find_contig_insertions(int contig_id, ctpl::thread_pool& thread_pool, std::
         }
     }
 
-    delete l_dc_file;
-    delete r_dc_file;
 }
 
 int main(int argc, char* argv[]) {
@@ -1295,11 +1425,18 @@ int main(int argc, char* argv[]) {
         return sv_output_order(sv1, sv2);
     });
 
+    // Keep ordinary records when both pair types report the same insertion, and keep one copy of each clip-only record.
+    std::unordered_set<std::string> insertion_keys;
+    for (const auto& insertion : insertions) {
+        if (!clip_only_insertions.count(insertion.get())) insertion_keys.insert(insertion->unique_key());
+    }
+
 	int a_id = 0, t_id = 0;
 	for (const std::shared_ptr<sv_t>& insertion : insertions) {
         if (insertion->ins_seq.length() < config.min_assembled_ins_size) {
             continue;
         }
+        if (clip_only_insertions.count(insertion.get()) && !insertion_keys.insert(insertion->unique_key()).second) continue;
 
         if (insertion->source == "REFERENCE_GUIDED_ASSEMBLY") insertion->id = "T_INS_" + std::to_string(t_id++);
         else insertion->id = "A_INS_" + std::to_string(a_id++);
