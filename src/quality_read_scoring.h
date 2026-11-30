@@ -110,10 +110,11 @@ inline void quality_align(const quality_read_encoding_t& encoded, const char* ta
     context.aligner.Align(encoded.query.c_str(), context.target.c_str(), target_len, filter, alignment, 0);
 }
 
-inline StripedSmithWaterman::Alignment quality_align_fast(const char* raw_seq, const quality_read_encoding_t& encoded, const char* target, int target_len, const StripedSmithWaterman::Filter& filter, bool require_exact_match = false) {
-    StripedSmithWaterman::Alignment alignment;
+// True when the existing exact-match rules have fully resolved the request.
+inline bool resolve_quality_alignment(const char* raw_seq, const quality_read_encoding_t& encoded, const char* target, int target_len,
+                                      const StripedSmithWaterman::Filter& filter, bool require_exact_match, StripedSmithWaterman::Alignment& alignment) {
     alignment.Clear();
-    if (raw_seq == nullptr || target == nullptr || target_len <= 0) return alignment;
+    if (raw_seq == nullptr || target == nullptr || target_len <= 0) return true;
     int query_len = std::strlen(raw_seq);
     if (query_len > 0 && query_len <= target_len && std::strspn(raw_seq, "ACGT") == static_cast<size_t>(query_len)) {
         const char* match = std::strstr(target, raw_seq);
@@ -136,10 +137,16 @@ inline StripedSmithWaterman::Alignment quality_align_fast(const char* raw_seq, c
                 alignment.cigar.push_back(bam_cigar_gen(query_len, BAM_CEQUAL));
                 alignment.cigar_string = std::to_string(query_len)+"=";
             }
-            return alignment;
+            return true;
         }
     }
-    if (!require_exact_match) quality_align(encoded, target, target_len, filter, &alignment);
+    return require_exact_match;
+}
+
+inline StripedSmithWaterman::Alignment quality_align_fast(const char* raw_seq, const quality_read_encoding_t& encoded, const char* target, int target_len, const StripedSmithWaterman::Filter& filter, bool require_exact_match = false) {
+    StripedSmithWaterman::Alignment alignment;
+    if (!resolve_quality_alignment(raw_seq, encoded, target, target_len, filter, require_exact_match, alignment))
+        quality_align(encoded, target, target_len, filter, &alignment);
     return alignment;
 }
 

@@ -10,7 +10,7 @@
 #include "../libs/ssw_selected.h"
 
 #include "genotype.h"
-#include "quality_read_scoring.h"
+#include "evidence_batch.h"
 #include "interchrom_mate.h"
 #include "var_consensus_cache.h"
 
@@ -194,9 +194,64 @@ void write_aligned_del_read_evidence(deletion_t* del, open_samFile_t* bam_file, 
     hts_itr_t* iter = sam_itr_regarray(bam_file->idx, bam_file->header, regions, 2);
     bam1_t* read = bam_init1();
 
-    StripedSmithWaterman::Filter filter_with_pos(true, false, 0, 32767);
     StripedSmithWaterman::Filter filter_with_pos_and_cigar(true, true, 0, 32767);
-    StripedSmithWaterman::Alignment alt_aln, ref1_aln, ref2_aln;
+    std::vector<evidence_batch::read_t> rows;
+    auto classify = [&](evidence_batch::read_t& row) {
+        bam1_t* read = row.read.get();
+        const auto& encoded = row.encoded;
+        bool cross = mapped_interchrom_pair(read);
+        const auto& ref1_aln = row.result[0];
+        const auto& ref2_aln = row.result[1];
+        uint16_t ref_aln_score = 0;
+        bool ref_bp1_better = false, ref_bp2_better = false;
+        bool ref_is_exact_match = row.perfect;
+        if (ref_is_exact_match) {
+            ref_aln_score = encoded.match_sum;
+            if (read->core.pos < del_start && bam_endpos(read) > del_start) ref_bp1_better = true;
+            if (read->core.pos < del_end && bam_endpos(read) > del_end) ref_bp2_better = true;
+        } else {
+            ref_aln_score = ref1_aln.sw_score >= ref2_aln.sw_score ? ref1_aln.sw_score : ref2_aln.sw_score;
+            ref_bp1_better = ref1_aln.sw_score >= ref2_aln.sw_score && ref1_aln.ref_begin < targets.ref_bp1_pos && ref1_aln.ref_end >= targets.ref_bp1_pos;
+            ref_bp2_better = ref2_aln.sw_score >= ref1_aln.sw_score && ref2_aln.ref_begin < targets.ref_bp2_pos && ref2_aln.ref_end >= targets.ref_bp2_pos;
+        }
+
+        auto alt_aln = quality_align_fast(row.sequence.c_str(), encoded, targets.alt_seq, targets.alt_len, filter_with_pos_and_cigar, ref_is_exact_match);
+        hts_pos_t alt_right_flank_pos = targets.alt_lh_len + del->ins_seq.length();
+        bool alt_spans_bp1 = alt_aln.ref_begin < targets.alt_lh_len && alt_aln.ref_end >= targets.alt_lh_len;
+        bool alt_spans_bp2 = alt_aln.ref_begin < alt_right_flank_pos && alt_aln.ref_end >= alt_right_flank_pos;
+        bool alt_better = alt_aln.sw_score > ref_aln_score && (alt_spans_bp1 || alt_spans_bp2);
+        if (alt_better) {
+            if (quality_passes_original_bam_alt_veto(read, contig_seq, contig_len, encoded, alt_aln.sw_score) &&
+                (!cross || mates.supports(worker,del,read,{mate_anchor(read,alt_aln,-targets.alt_lh_len)},stats.max_is,stats.read_len,contig_seq,contig_len,config,mate_context))) {
+                if (alt_spans_bp1) {
+                    alt_bp1_reads.push_back(row.read);
+                    alt_bp1_scores.push_back(alt_aln.sw_score);
+                    alt_bp1_positions.push_back(alt_aln.ref_begin);
+                }
+                if (alt_spans_bp2) {
+                    alt_bp2_reads.push_back(row.read);
+                    alt_bp2_scores.push_back(alt_aln.sw_score);
+                    alt_bp2_positions.push_back(alt_aln.ref_begin);
+                }
+            }
+        } else if (cross) return;
+        else if (ref_aln_score > alt_aln.sw_score) {
+            if (ref_bp1_better) {
+                ref_bp1_reads.push_back(row.read);
+            }
+            if (ref_bp2_better) {
+                ref_bp2_reads.push_back(row.read);
+            }
+        } else {
+            er_read_names.push_back(read_name_with_suffix(read));
+        }
+    };
+    auto flush = [&]() {
+        evidence_batch::score_window(rows, targets.ref_bp1_seq, targets.ref_bp1_len, 0, false);
+        evidence_batch::score_window(rows, targets.ref_bp2_seq, targets.ref_bp2_len, 1, false);
+        for (auto& row : rows) classify(row);
+        rows.clear();
+    };
     while (sam_itr_next(bam_file->file, iter, read) >= 0) {
         if (is_unmapped(read) || !is_primary(read)) continue;
         if (has_sequencing_3prime_poly_g_clip(read)) continue;
@@ -226,54 +281,10 @@ void write_aligned_del_read_evidence(deletion_t* del, open_samFile_t* bam_file, 
             del->sample_info.too_deep = true;
             break;
         }
-
-        uint16_t ref_aln_score = 0;
-        bool ref_bp1_better = false, ref_bp2_better = false;
-        bool ref_is_exact_match = is_perfectly_aligned(read);
-        if (ref_is_exact_match) {
-            ref_aln_score = encoded.match_sum;
-            if (read->core.pos < del_start && bam_endpos(read) > del_start) ref_bp1_better = true;
-            if (read->core.pos < del_end && bam_endpos(read) > del_end) ref_bp2_better = true;
-        } else {
-            quality_align(encoded, targets.ref_bp1_seq, targets.ref_bp1_len, filter_with_pos, &ref1_aln);
-            quality_align(encoded, targets.ref_bp2_seq, targets.ref_bp2_len, filter_with_pos, &ref2_aln);
-            ref_aln_score = ref1_aln.sw_score >= ref2_aln.sw_score ? ref1_aln.sw_score : ref2_aln.sw_score;
-            ref_bp1_better = ref1_aln.sw_score >= ref2_aln.sw_score && ref1_aln.ref_begin < targets.ref_bp1_pos && ref1_aln.ref_end >= targets.ref_bp1_pos;
-            ref_bp2_better = ref2_aln.sw_score >= ref1_aln.sw_score && ref2_aln.ref_begin < targets.ref_bp2_pos && ref2_aln.ref_end >= targets.ref_bp2_pos;
-        }
-
-        alt_aln = quality_align_fast(seq.c_str(), encoded, targets.alt_seq, targets.alt_len, filter_with_pos_and_cigar, ref_is_exact_match);
-        hts_pos_t alt_right_flank_pos = targets.alt_lh_len + del->ins_seq.length();
-        bool alt_spans_bp1 = alt_aln.ref_begin < targets.alt_lh_len && alt_aln.ref_end >= targets.alt_lh_len;
-        bool alt_spans_bp2 = alt_aln.ref_begin < alt_right_flank_pos && alt_aln.ref_end >= alt_right_flank_pos;
-        bool alt_better = alt_aln.sw_score > ref_aln_score && (alt_spans_bp1 || alt_spans_bp2);
-        if (alt_better) {
-            if (quality_passes_original_bam_alt_veto(read, contig_seq, contig_len, encoded, alt_aln.sw_score) &&
-                (!cross || mates.supports(worker,del,read,{mate_anchor(read,alt_aln,-targets.alt_lh_len)},stats.max_is,stats.read_len,contig_seq,contig_len,config,mate_context))) {
-                std::shared_ptr<bam1_t> alt_read(bam_dup1(read), bam_destroy1);
-                if (alt_spans_bp1) {
-                    alt_bp1_reads.push_back(alt_read);
-                    alt_bp1_scores.push_back(alt_aln.sw_score);
-                    alt_bp1_positions.push_back(alt_aln.ref_begin);
-                }
-                if (alt_spans_bp2) {
-                    alt_bp2_reads.push_back(alt_read);
-                    alt_bp2_scores.push_back(alt_aln.sw_score);
-                    alt_bp2_positions.push_back(alt_aln.ref_begin);
-                }
-            }
-        } else if (cross) continue;
-        else if (ref_aln_score > alt_aln.sw_score) {
-            if (ref_bp1_better) {
-                ref_bp1_reads.push_back(std::shared_ptr<bam1_t>(bam_dup1(read), bam_destroy1));
-            }
-            if (ref_bp2_better) {
-                ref_bp2_reads.push_back(std::shared_ptr<bam1_t>(bam_dup1(read), bam_destroy1));
-            }
-        } else {
-            er_read_names.push_back(read_name_with_suffix(read));
-        }
+        rows.emplace_back(read, std::move(seq), std::move(encoded), is_perfectly_aligned(read));
+        if (rows.size() == evidence_batch::read_batch_size) flush();
     }
+    if (!rows.empty()) flush();
 
     free(regions[0]);
     free(regions[1]);

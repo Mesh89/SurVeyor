@@ -4,7 +4,7 @@
 #include "stat_tests.h"
 
 #include "genotype.h"
-#include "quality_read_scoring.h"
+#include "evidence_batch.h"
 #include "interchrom_mate.h"
 #include "var_consensus_cache.h"
 
@@ -131,10 +131,66 @@ void write_aligned_ins_read_evidence(insertion_t* ins, open_samFile_t* bam_file,
     std::vector<std::shared_ptr<bam1_t>> alt_bp1_reads, alt_bp2_reads, ref_bp1_reads, ref_bp2_reads;
     std::vector<std::string> er_read_names;
     std::vector<int> alt_bp1_positions, alt_bp2_positions, alt_bp1_scores, alt_bp2_scores;
-    StripedSmithWaterman::Filter filter_with_pos(true, false, 0, 32767);
-    StripedSmithWaterman::Alignment alt1_aln, alt2_aln, ref1_aln, ref2_aln;
-
     int aln_reads = 0;
+    std::vector<evidence_batch::read_t> rows;
+    auto classify = [&](evidence_batch::read_t& row) {
+        bam1_t* read = row.read.get();
+        const auto& encoded = row.encoded;
+        auto& ref1_aln = row.result[0];
+        auto& ref2_aln = row.result[1];
+        auto& alt1_aln = row.result[2];
+        auto& alt2_aln = row.result[3];
+        bool alt1_covers_bp1 = alt1_aln.ref_begin <= targets.alt_bp1_pos && alt1_aln.ref_end >= targets.alt_bp1_pos;
+        bool alt2_covers_bp2 = alt2_aln.ref_begin <= targets.alt_bp2_pos && alt2_aln.ref_end >= targets.alt_bp2_pos;
+        bool ref1_covers_bp1, ref2_covers_bp2;
+        if (row.perfect) {
+            ref1_aln.Clear();
+            ref2_aln.Clear();
+            ref1_aln.sw_score = encoded.match_sum;
+            ref2_aln.sw_score = encoded.match_sum;
+            ref1_covers_bp1 = read->core.pos <= targets.ins_start && bam_endpos(read) > targets.ins_start;
+            ref2_covers_bp2 = read->core.pos <= targets.ins_end && bam_endpos(read) > targets.ins_end;
+        } else {
+            ref1_covers_bp1 = ref1_aln.ref_begin <= targets.ref_bp1_pos_with_aux && ref1_aln.ref_end >= targets.ref_bp1_pos_with_aux;
+            ref2_covers_bp2 = ref2_aln.ref_begin <= targets.ref_bp2_pos_with_aux && ref2_aln.ref_end >= targets.ref_bp2_pos_with_aux;
+        }
+        StripedSmithWaterman::Alignment& alt_aln = alt1_aln.sw_score >= alt2_aln.sw_score ? alt1_aln : alt2_aln;
+        StripedSmithWaterman::Alignment& ref_aln = ref1_aln.sw_score >= ref2_aln.sw_score ? ref1_aln : ref2_aln;
+        if (alt_aln.sw_score > ref_aln.sw_score) {
+            // Keep a vetoed ALT read out of the existing REF/ER branches.
+            bool alt_eligible = quality_passes_original_bam_alt_veto(read, contig_seq, contig_len, encoded, alt_aln.sw_score);
+            bool first = alt1_covers_bp1 && alt1_aln.sw_score >= alt2_aln.sw_score;
+            bool second = alt2_covers_bp2 && alt2_aln.sw_score >= alt1_aln.sw_score;
+            if (alt_eligible && (first || second) && mapped_interchrom_pair(read)) {
+                hts_pos_t left = first ? mate_anchor(read,alt1_aln,-targets.alt_bp1_pos) : HTS_POS_MAX;
+                hts_pos_t right = second ? mate_anchor(read,alt2_aln,hts_pos_t(ins->ins_seq.size())-targets.alt_bp2_pos) : HTS_POS_MAX;
+                alt_eligible = mates.supports(worker,ins,read,{left,right},stats.max_is,stats.read_len,contig_seq,contig_len,config,mate_context);
+            }
+            if (alt_eligible && alt1_aln.sw_score >= alt2_aln.sw_score && alt1_covers_bp1) {
+                alt_bp1_reads.push_back(row.read);
+                alt_bp1_scores.push_back(alt1_aln.sw_score);
+                alt_bp1_positions.push_back(alt1_aln.ref_begin);
+            }
+            if (alt_eligible && alt1_aln.sw_score <= alt2_aln.sw_score && alt2_covers_bp2) {
+                alt_bp2_reads.push_back(row.read);
+                alt_bp2_scores.push_back(alt2_aln.sw_score);
+                alt_bp2_positions.push_back(alt2_aln.ref_begin);
+            }
+        } else if (!row.only_allow_alt && alt_aln.sw_score < ref_aln.sw_score && !is_clipped(ref_aln, config.min_clip_len)) {
+            if (ref1_aln.sw_score >= ref2_aln.sw_score && ref1_covers_bp1) ref_bp1_reads.push_back(row.read);
+            if (ref1_aln.sw_score <= ref2_aln.sw_score && ref2_covers_bp2) ref_bp2_reads.push_back(row.read);
+        } else if (!row.only_allow_alt && alt_aln.sw_score == ref_aln.sw_score) {
+            er_read_names.push_back(read_name_with_suffix(read));
+        }
+    };
+    auto flush = [&]() {
+        evidence_batch::score_window(rows, targets.ref_bp1_seq_with_aux.get(), targets.ref_bp1_len_with_aux, 0, false);
+        evidence_batch::score_window(rows, targets.ref_bp2_seq_with_aux.get(), targets.ref_bp2_len_with_aux, 1, false);
+        evidence_batch::score_window(rows, targets.alt_bp1_seq.get(), targets.alt_bp1_len, 2, true);
+        evidence_batch::score_window(rows, targets.alt_bp2_seq.get(), targets.alt_bp2_len, 3, true);
+        for (auto& row : rows) classify(row);
+        rows.clear();
+    };
     while (sam_itr_next(bam_file->file, iter, read) >= 0) {
         if (is_unmapped(read) || !is_primary(read)) continue;
         if (has_sequencing_3prime_poly_g_clip(read)) continue;
@@ -153,54 +209,10 @@ void write_aligned_ins_read_evidence(insertion_t* ins, open_samFile_t* bam_file,
 
         std::string seq = get_sequence(read);
         quality_read_encoding_t encoded = encode_quality_read(read, seq, false, contig_seq, contig_len, config);
-        bool ref_is_exact_match = is_perfectly_aligned(read);
-        alt1_aln = quality_align_fast(seq.c_str(), encoded, targets.alt_bp1_seq.get(), targets.alt_bp1_len, filter_with_pos, ref_is_exact_match);
-        alt2_aln = quality_align_fast(seq.c_str(), encoded, targets.alt_bp2_seq.get(), targets.alt_bp2_len, filter_with_pos, ref_is_exact_match);
-        bool alt1_covers_bp1 = alt1_aln.ref_begin <= targets.alt_bp1_pos && alt1_aln.ref_end >= targets.alt_bp1_pos;
-        bool alt2_covers_bp2 = alt2_aln.ref_begin <= targets.alt_bp2_pos && alt2_aln.ref_end >= targets.alt_bp2_pos;
-        bool ref1_covers_bp1, ref2_covers_bp2;
-        if (ref_is_exact_match) {
-            ref1_aln.Clear();
-            ref2_aln.Clear();
-            ref1_aln.sw_score = encoded.match_sum;
-            ref2_aln.sw_score = encoded.match_sum;
-            ref1_covers_bp1 = read->core.pos <= targets.ins_start && bam_endpos(read) > targets.ins_start;
-            ref2_covers_bp2 = read->core.pos <= targets.ins_end && bam_endpos(read) > targets.ins_end;
-        } else {
-            quality_align(encoded, targets.ref_bp1_seq_with_aux.get(), targets.ref_bp1_len_with_aux, filter_with_pos, &ref1_aln);
-            quality_align(encoded, targets.ref_bp2_seq_with_aux.get(), targets.ref_bp2_len_with_aux, filter_with_pos, &ref2_aln);
-            ref1_covers_bp1 = ref1_aln.ref_begin <= targets.ref_bp1_pos_with_aux && ref1_aln.ref_end >= targets.ref_bp1_pos_with_aux;
-            ref2_covers_bp2 = ref2_aln.ref_begin <= targets.ref_bp2_pos_with_aux && ref2_aln.ref_end >= targets.ref_bp2_pos_with_aux;
-        }
-        StripedSmithWaterman::Alignment& alt_aln = alt1_aln.sw_score >= alt2_aln.sw_score ? alt1_aln : alt2_aln;
-        StripedSmithWaterman::Alignment& ref_aln = ref1_aln.sw_score >= ref2_aln.sw_score ? ref1_aln : ref2_aln;
-        if (alt_aln.sw_score > ref_aln.sw_score) {
-            // Keep a vetoed ALT read out of the existing REF/ER branches.
-            bool alt_eligible = quality_passes_original_bam_alt_veto(read, contig_seq, contig_len, encoded, alt_aln.sw_score);
-            bool first = alt1_covers_bp1 && alt1_aln.sw_score >= alt2_aln.sw_score;
-            bool second = alt2_covers_bp2 && alt2_aln.sw_score >= alt1_aln.sw_score;
-            if (alt_eligible && (first || second) && mapped_interchrom_pair(read)) {
-                hts_pos_t left = first ? mate_anchor(read,alt1_aln,-targets.alt_bp1_pos) : HTS_POS_MAX;
-                hts_pos_t right = second ? mate_anchor(read,alt2_aln,hts_pos_t(ins->ins_seq.size())-targets.alt_bp2_pos) : HTS_POS_MAX;
-                alt_eligible = mates.supports(worker,ins,read,{left,right},stats.max_is,stats.read_len,contig_seq,contig_len,config,mate_context);
-            }
-            if (alt_eligible && alt1_aln.sw_score >= alt2_aln.sw_score && alt1_covers_bp1) {
-                alt_bp1_reads.push_back(std::shared_ptr<bam1_t>(bam_dup1(read), bam_destroy1));
-                alt_bp1_scores.push_back(alt1_aln.sw_score);
-                alt_bp1_positions.push_back(alt1_aln.ref_begin);
-            }
-            if (alt_eligible && alt1_aln.sw_score <= alt2_aln.sw_score && alt2_covers_bp2) {
-                alt_bp2_reads.push_back(std::shared_ptr<bam1_t>(bam_dup1(read), bam_destroy1));
-                alt_bp2_scores.push_back(alt2_aln.sw_score);
-                alt_bp2_positions.push_back(alt2_aln.ref_begin);
-            }
-        } else if (!only_allow_alt && alt_aln.sw_score < ref_aln.sw_score && !is_clipped(ref_aln, config.min_clip_len)) {
-            if (ref1_aln.sw_score >= ref2_aln.sw_score && ref1_covers_bp1) ref_bp1_reads.push_back(std::shared_ptr<bam1_t>(bam_dup1(read), bam_destroy1));
-            if (ref1_aln.sw_score <= ref2_aln.sw_score && ref2_covers_bp2) ref_bp2_reads.push_back(std::shared_ptr<bam1_t>(bam_dup1(read), bam_destroy1));
-        } else if (!only_allow_alt && alt_aln.sw_score == ref_aln.sw_score) {
-            er_read_names.push_back(read_name_with_suffix(read));
-        }
+        rows.emplace_back(read, std::move(seq), std::move(encoded), is_perfectly_aligned(read), only_allow_alt);
+        if (rows.size() == evidence_batch::read_batch_size) flush();
     }
+    if (!rows.empty()) flush();
 
     free(regions[0]);
     free(regions[1]);
