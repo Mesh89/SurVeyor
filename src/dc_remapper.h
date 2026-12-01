@@ -19,6 +19,7 @@ struct insertion_cluster_t {
     std::shared_ptr<std::once_flag> semi_mapped_mates_fetched = std::make_shared<std::once_flag>();
     std::shared_ptr<consensus_t> clip_consensus = NULL;
     bool clip_only = false; // A clip consensus without a stable-read cluster.
+    bool clip_mate = false; // A cluster whose stable reads are all clip-mate stable ends.
 
     insertion_cluster_t() : start(0), end(0) {
         cluster = std::make_shared<cluster_t>();
