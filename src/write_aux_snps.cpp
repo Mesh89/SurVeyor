@@ -58,6 +58,18 @@ bool is_literal_allele_record(bcf1_t* record) {
     return alt[0] != '<' && strchr(alt, '[') == NULL && strchr(alt, ']') == NULL;
 }
 
+int pure_indel_type(bcf1_t* record) {
+    bcf_unpack(record, BCF_UN_STR);
+    if (record->n_allele != 2) return VCF_OTHER;
+    const char* ref = record->d.allele[0];
+    const char* alt = record->d.allele[1];
+    if (ref[0] != alt[0]) return VCF_OTHER;
+    size_t ref_len = strlen(ref), alt_len = strlen(alt);
+    if (ref_len == 1 && alt_len > 1 && strspn(alt, "ACGTN") == alt_len) return VCF_INS;
+    if (alt_len == 1 && ref_len > 1 && strspn(ref, "ACGTN") == ref_len) return VCF_DEL;
+    return VCF_OTHER;
+}
+
 bool same_record_identity(bcf_hdr_t* hdr, bcf1_t* b1, bcf1_t* b2) {
     bcf_unpack(b1, BCF_UN_STR);
     bcf_unpack(b2, BCF_UN_STR);
@@ -329,9 +341,17 @@ void merge_variant_records(bcf_hdr_t* hdr, bcf1_t* first, bcf1_t* second) {
         set_gt(hdr, first, 1, 1);
 
     }
-    // If the first record is a 1/1, but the probability of the second record to exist (EPR) is higher
-    // than the probability of the first record to be homozygous (HOPR), accept both as 0/1
-    else if (first_alt_alleles >= 2 && !same_record_identity(hdr, first, second)) {
+    // If the other allele's EPR exceeds the homozygous call's HOPR, accept both as 0/1.
+    // Compare in either order for two pure insertions or two pure deletions at the same diploid anchor.
+    else {
+        if (first_alt_alleles == 1) {
+            if (second_alt_alleles < 2 || first->rid != second->rid || first->pos != second->pos) return;
+            int type = pure_indel_type(first);
+            if (type == VCF_OTHER || pure_indel_type(second) != type || first->d.allele[0][0] != second->d.allele[0][0]) return;
+            if (is_haploid_region(bcf_seqname_safe(hdr, first), first->pos, first->pos) ||
+                    get_bcf_gt(hdr, first).size() != 2 || get_bcf_gt(hdr, second).size() != 2) return;
+            std::swap(first, second);
+        }
         float second_epr = get_sv_epr(hdr, second);
         float first_hopr = get_sv_hopr(hdr, first);
         if (second_epr > first_hopr) {
