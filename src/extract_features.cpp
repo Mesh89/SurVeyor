@@ -79,6 +79,8 @@ const std::vector<std::string>& default_feature_names() {
         "SSP2_RSP2_2_NM_Z_SCORE",
         "HP_RUN_S_NORM",
         "ADJ_HP_LEN", "ADJ_HP_EXPOSED_ALT_SHARE", "ADJ_HP_CLEAN_ALT_FRAC",
+        "OTHER1_SAME_UNIT",
+        "OTHER1_POS_DIST", "OTHER2_POS_DIST",
     };
     return names;
 }
@@ -95,6 +97,7 @@ struct alt_read_metrics_t {
     bool has_extension_evidence;
     double aas_ars_diff_to_len;
     bool has_assembly_evidence;
+    std::string repeat_unit;
 
     double ar(int bp_idx) const { return bp_idx == 0 ? ar1 : ar2; }
     double arc(int bp_idx) const { return bp_idx == 0 ? ar1c : ar2c; }
@@ -104,6 +107,9 @@ struct alt_read_metrics_t {
 
 struct selected_alt_read_metrics_t {
     double ar, arc, archq, are, hp_genotyped, min_archq, min_ar_over_nar, min_arc_over_narc, min_are_over_nare, xaas_xars_diff_to_len, aas_ars_diff_to_len;
+    const std::string* repeat_unit;
+    bool found;
+    int64_t start;
 };
 
 struct model_data_t {
@@ -283,6 +289,29 @@ std::string get_svinsseq(bcf_hdr_t* hdr, bcf1_t* record) {
         return left+"-"+right;
     }
     return "";
+}
+
+std::string get_indel_repeat_unit(bcf_hdr_t* hdr, bcf1_t* record) {
+    bcf_unpack(record, BCF_UN_STR);
+    if (record->n_allele < 2) return "";
+    const char* ref = record->d.allele[0], *alt = record->d.allele[1];
+    std::string sequence;
+    if (alt[0] == '<') {
+        if (get_svtype(hdr, record) != "INS" || !has_info(hdr, record, "SVINSSEQ")) return "";
+        sequence = get_svinsseq(hdr, record);
+        if (sequence == ".") return "";
+    } else {
+        if (strpbrk(alt, "[]*.") != NULL) return "";
+        size_t ref_len = strlen(ref), alt_len = strlen(alt);
+        if (ref_len == alt_len) return "";
+        sequence = (ref_len > alt_len ? ref : alt)+1;
+    }
+
+    // A repeat unit must tile the entire event sequence.
+    for (size_t period = 1; period <= sequence.size()/2; period++) {
+        if (sequence.size()%period == 0 && std::equal(sequence.begin()+period, sequence.end(), sequence.begin())) return sequence.substr(0, period);
+    }
+    return sequence;
 }
 
 int64_t get_main_svlen(bcf_hdr_t* hdr, bcf1_t* record) {
@@ -469,7 +498,7 @@ selected_alt_read_metrics_t select_alt_read_metrics_for_oar_vids(bcf_hdr_t* hdr,
         auto it = alt_reads_by_vid.find(vid);
         if (it != alt_reads_by_vid.end()) for (const alt_read_metrics_t& values : it->second) candidates.push_back({&values, vid});
     }
-    if (candidates.empty()) return {0, 0, 0, 0, 0, 0, 0, 0, 0, NAN_VALUE, NAN_VALUE};
+    if (candidates.empty()) return {0, 0, 0, 0, 0, 0, 0, 0, 0, NAN_VALUE, NAN_VALUE, nullptr, false, 0};
     auto better = [bp_idx](const candidate_t& a, const candidate_t& b) {
         if (a.first->ar(bp_idx) != b.first->ar(bp_idx)) return a.first->ar(bp_idx) > b.first->ar(bp_idx);
         if (a.first->arc(bp_idx) != b.first->arc(bp_idx)) return a.first->arc(bp_idx) > b.first->arc(bp_idx);
@@ -480,7 +509,7 @@ selected_alt_read_metrics_t select_alt_read_metrics_for_oar_vids(bcf_hdr_t* hdr,
     double min_ar_over_nar = std::min(selected->ar1/std::max(1.0, selected->ar1+selected->oar1+selected->rr1), selected->ar2/std::max(1.0, selected->ar2+selected->oar2+selected->rr2));
     double min_arc_over_narc = std::min(selected->ar1c/std::max(1.0, selected->ar1c+selected->oar1c+selected->rr1c), selected->ar2c/std::max(1.0, selected->ar2c+selected->oar2c+selected->rr2c));
     double min_are_over_nare = std::min(selected->ar1e/std::max(1.0, selected->ar1e+selected->oar1e+selected->rr1e), selected->ar2e/std::max(1.0, selected->ar2e+selected->oar2e+selected->rr2e));
-    return {selected->ar(bp_idx), selected->arc(bp_idx), selected->archq(bp_idx), selected->are(bp_idx), (double)selected->hp_genotyped, std::min(selected->ar1chq, selected->ar2chq), min_ar_over_nar, min_arc_over_narc, min_are_over_nare, selected->has_extension_evidence ? selected->xaas_xars_diff_to_len : NAN_VALUE, selected->has_assembly_evidence ? selected->aas_ars_diff_to_len : NAN_VALUE};
+    return {selected->ar(bp_idx), selected->arc(bp_idx), selected->archq(bp_idx), selected->are(bp_idx), (double)selected->hp_genotyped, std::min(selected->ar1chq, selected->ar2chq), min_ar_over_nar, min_arc_over_narc, min_are_over_nare, selected->has_extension_evidence ? selected->xaas_xars_diff_to_len : NAN_VALUE, selected->has_assembly_evidence ? selected->aas_ars_diff_to_len : NAN_VALUE, &selected->repeat_unit, true, selected->start};
 }
 
 void add_base_count_features(features_t& features, const std::vector<double>& counts, const std::string& prefix, const std::string& max_name) {
@@ -618,6 +647,11 @@ std::vector<double> record_to_features(bcf_hdr_t* hdr, bcf1_t* record, const sta
     features["AREF"] = ar1ef+ar2ef; features["ARER"] = ar1er+ar2er; features["MAXARED"] = std::max(features["AREF"], features["ARER"]);
 
     selected_alt_read_metrics_t other1 = select_alt_read_metrics_for_oar_vids(hdr, record, "OAR1VID", 0, alt_reads_by_vid), other2 = select_alt_read_metrics_for_oar_vids(hdr, record, "OAR2VID", 1, alt_reads_by_vid);
+    features["OTHER1_SAME_UNIT"] = NAN_VALUE;
+    if (other1.found && !other1.repeat_unit->empty()) {
+        std::string repeat_unit = get_indel_repeat_unit(hdr, record);
+        if (!repeat_unit.empty()) features["OTHER1_SAME_UNIT"] = repeat_unit.size() == other1.repeat_unit->size() && (repeat_unit+repeat_unit).find(*other1.repeat_unit) != std::string::npos;
+    }
     // OAR C/CHQ/E classify the target's shared reads relative to their assigned donors.
     double oar1 = get_format_number(hdr, record, "OAR1", 0), oar1c = get_format_number(hdr, record, "OAR1C", 0), oar1chq = get_format_number(hdr, record, "OAR1CHQ", 0), oar1e = get_format_number(hdr, record, "OAR1E", 0), oar1max = get_format_number(hdr, record, "OAR1MAX", 0);
     double oar2 = get_format_number(hdr, record, "OAR2", 0), oar2c = get_format_number(hdr, record, "OAR2C", 0), oar2chq = get_format_number(hdr, record, "OAR2CHQ", 0), oar2e = get_format_number(hdr, record, "OAR2E", 0), oar2max = get_format_number(hdr, record, "OAR2MAX", 0);
@@ -627,6 +661,7 @@ std::vector<double> record_to_features(bcf_hdr_t* hdr, bcf1_t* record, const sta
         selected_alt_read_metrics_t other = bp == 1 ? other1 : other2;
         double oar = bp == 1 ? oar1 : oar2, oarc = bp == 1 ? oar1c : oar2c, oarchq = bp == 1 ? oar1chq : oar2chq, oare = bp == 1 ? oar1e : oar2e, oarmax = bp == 1 ? oar1max : oar2max;
         std::string n = std::to_string(bp);
+        features["OTHER"+n+"_POS_DIST"] = other.found ? double(std::abs(record->pos-other.start)) : NAN_VALUE;
         // Ratios use raw counts. Support is uncapped: MAX spans donor breakpoints and assigned VID associations,
         // whereas the selected donor's AR is classified support at this target breakpoint index.
         features["OAR"+n+"MAX_OVER_OAR"+n] = oarmax/std::max(1.0, oar); features["OAR"+n+"MAX_OVER_OTHER"+n+"_AR"] = oarmax/std::max(1.0, other.ar);
@@ -847,7 +882,7 @@ std::unordered_map<std::string, std::vector<alt_read_metrics_t>> load_alt_read_m
         bool has_ar2 = has_format(hdr, record, "AR2");
         double oar2 = has_ar2 ? get_format_number(hdr, record, "OAR2", 0) : oar1, oar2c = has_ar2 ? get_format_number(hdr, record, "OAR2C", 0) : oar1c, oar2e = has_ar2 ? get_format_number(hdr, record, "OAR2E", 0) : oar1e;
         std::string id = record->d.id == NULL ? "." : record->d.id;
-        alt_reads_by_vid[normalize_sv_id(id)].push_back({ar1, ar2, ar1c, ar2c, ar1chq, ar2chq, ar1e, ar2e, gt_as_homopolymer(hdr, record), bcf_seqname(hdr, record), record->pos, record_stop(record), rr1, rr2, rr1c, rr2c, rr1e, rr2e, oar1, oar2, oar1c, oar2c, oar1e, oar2e, consensus_alt_ref_score_diff_to_len(hdr, record, "X"), has_extension_evidence(hdr, record), consensus_alt_ref_score_diff_to_len(hdr, record, ""), has_assembly_evidence(hdr, record)});
+        alt_reads_by_vid[normalize_sv_id(id)].push_back({ar1, ar2, ar1c, ar2c, ar1chq, ar2chq, ar1e, ar2e, gt_as_homopolymer(hdr, record), bcf_seqname(hdr, record), record->pos, record_stop(record), rr1, rr2, rr1c, rr2c, rr1e, rr2e, oar1, oar2, oar1c, oar2c, oar1e, oar2e, consensus_alt_ref_score_diff_to_len(hdr, record, "X"), has_extension_evidence(hdr, record), consensus_alt_ref_score_diff_to_len(hdr, record, ""), has_assembly_evidence(hdr, record), get_indel_repeat_unit(hdr, record)});
     }
     bcf_sr_destroy(reader);
     return alt_reads_by_vid;
