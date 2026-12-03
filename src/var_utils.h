@@ -8,6 +8,7 @@
 #include "types.h"
 
 const int MIN_HP_LEN_FOR_HP_GENOTYPING = 3;
+const int MIN_REF_HP_LEN = 5;
 
 inline bool is_homopolymer_indel(sv_t* sv, char* chr_seq) {
 	if (sv->svtype() == "DEL") {

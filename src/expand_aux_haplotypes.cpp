@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -184,9 +185,93 @@ bool atom_is_contradicted(const aux_haplotype_t& haplotype, const allele_edit_t&
     return pairs_main_alt >= 1 && pairs_main_atom == 0 && atom_reads <= 2;
 }
 
-void filter_aux_atoms(sv_t& sv, char* chr_seq, hts_pos_t chr_len, open_samFile_t& bam_file, stats_t& stats) {
+struct hp_tail_read_t {
+    bool reverse;
+    hts_pos_t pos, unclipped_start, unclipped_end;
+    std::vector<uint32_t> cigar;
+    size_t sequence_index;
+};
+
+hts_pos_t nearest_hp_boundary(const char* chr_seq, hts_pos_t chr_len, hts_pos_t pos, int direction) {
+    const int max_tail_pos = 66;
+    for (hts_pos_t near = pos+direction; near >= 0 && near < chr_len && (near-pos)*direction <= max_tail_pos; near += direction) {
+        char base = chr_seq[near];
+        // A run must start on this side of the SNP, even if it extends beyond the search distance.
+        if (base == chr_seq[near-direction] || !is_genomic_base(base)) continue;
+        hts_pos_t beyond = near+direction;
+        while (beyond >= 0 && beyond < chr_len && chr_seq[beyond] == base) beyond += direction;
+        if ((beyond-near)*direction >= MIN_REF_HP_LEN) return direction < 0 ? beyond+1 : beyond;
+        near = beyond-direction;
+    }
+    return -1;
+}
+
+int aligned_query_pos(const hp_tail_read_t& read, hts_pos_t pos) {
+    if (pos < read.pos || pos >= read.unclipped_end) return -1;
+    hts_pos_t ref_pos = read.pos;
+    int query_pos = 0;
+    for (uint32_t c : read.cigar) {
+        int len = bam_cigar_oplen(c), consumes = bam_cigar_type(bam_cigar_op(c));
+        if (consumes & 2) {
+            if (pos < ref_pos+len) return (consumes & 1) ? query_pos+pos-ref_pos : -1;
+            ref_pos += len;
+        }
+        if (consumes & 1) query_pos += len;
+    }
+    return -1;
+}
+
+std::vector<double> make_log_factorials(size_t max_n) {
+    std::vector<double> values(max_n+1, 0);
+    for (size_t i = 1; i <= max_n; i++) values[i] = values[i-1]+std::log(double(i));
+    return values;
+}
+
+struct hp_tail_counts_t {
+    size_t tail_alt = 0, tail_n = 0, clean_alt = 0, clean_n = 0;
+
+    void add(bool tail, bool alt) {
+        if (tail) {
+            tail_n++;
+            tail_alt += alt;
+        } else {
+            clean_n++;
+            clean_alt += alt;
+        }
+    }
+
+    double p_value() const {
+        const size_t max_n = 1000000;
+        size_t n = tail_n+clean_n;
+        if (tail_alt == 0 || clean_n == 0 || clean_alt != 0 || n > max_n) return 1;
+        static const std::vector<double> log_factorials = make_log_factorials(max_n);
+        // With no clean ALT reads, the upper tail is the probability of putting every ALT read in the tail group.
+        return std::exp(log_factorials[tail_n]-log_factorials[tail_n-tail_alt]+log_factorials[n-tail_alt]-log_factorials[n]);
+    }
+};
+
+bool snp_is_hp_tail_artefact(const snp_t& snp, const char* chr_seq, hts_pos_t chr_len, const std::vector<hp_tail_read_t>& hp_reads, const std::vector<std::pair<std::string, std::string>>& reads) {
+    hts_pos_t left_start = nearest_hp_boundary(chr_seq, chr_len, snp.pos, -1);
+    hts_pos_t right_end = nearest_hp_boundary(chr_seq, chr_len, snp.pos, 1);
+    int n_sides = (left_start >= 0)+(right_end >= 0);
+    if (n_sides == 0) return false;
+
+    char alt_base = toupper(snp.alt_base);
+    hp_tail_counts_t left, right;
+    for (const auto& read : hp_reads) {
+        int query_pos = aligned_query_pos(read, snp.pos);
+        if (query_pos < 0) continue;
+        bool alt = toupper(reads[read.sequence_index].second[query_pos]) == alt_base;
+        if (left_start >= 0) left.add(!read.reverse && read.unclipped_start <= left_start, alt);
+        if (right_end >= 0) right.add(read.reverse && read.unclipped_end >= right_end, alt);
+    }
+    double p = std::min(left.p_value(), right.p_value())*n_sides;
+    return p < 1e-3;
+}
+
+bool filter_aux_atoms(sv_t& sv, char* chr_seq, hts_pos_t chr_len, open_samFile_t& bam_file, stats_t& stats) {
     aux_haplotype_t haplotype = build_aux_haplotype(sv, chr_seq, chr_len);
-    if (haplotype.edits.empty()) return;
+    if (haplotype.edits.empty()) return false;
 
     hts_pos_t begin = sv.start, end = sv.end;
     for (const auto& edit : haplotype.edits) {
@@ -200,6 +285,7 @@ void filter_aux_atoms(sv_t& sv, char* chr_seq, hts_pos_t chr_len, open_samFile_t
     if (!iter) throw std::runtime_error("Unable to fetch reads for " + sv.id + ".");
     std::unique_ptr<bam1_t, decltype(&bam_destroy1)> read(bam_init1(), &bam_destroy1);
     std::vector<std::pair<std::string, std::string>> reads;
+    std::vector<hp_tail_read_t> hp_reads;
     int status;
     while ((status = sam_itr_next(bam_file.file, iter.get(), read.get())) >= 0) {
         if (!is_primary(read.get()) || read->core.l_qseq == 0) continue;
@@ -207,7 +293,11 @@ void filter_aux_atoms(sv_t& sv, char* chr_seq, hts_pos_t chr_len, open_samFile_t
         const uint8_t* encoded = bam_get_seq(read.get());
         for (int i = 0; i < read->core.l_qseq; i++) sequence[i] = seq_nt16_str[bam_seqi(encoded, i)];
         reads.push_back({bam_get_qname(read.get()), std::move(sequence)});
-        if (int64_t(reads.size()) >= max_reads) return;
+        if (int64_t(reads.size()) >= max_reads) return false;
+        if (!(read->core.flag & (BAM_FUNMAP | BAM_FQCFAIL | BAM_FDUP))) {
+            const uint32_t* cigar = bam_get_cigar(read.get());
+            hp_reads.push_back({bool(bam_is_rev(read.get())), read->core.pos, get_unclipped_start(read.get()), get_unclipped_end(read.get()), std::vector<uint32_t>(cigar, cigar+read->core.n_cigar), reads.size()-1});
+        }
     }
     if (status < -1) throw std::runtime_error("Unable to read BAM for " + sv.id + ".");
 
@@ -235,9 +325,15 @@ void filter_aux_atoms(sv_t& sv, char* chr_seq, hts_pos_t chr_len, open_samFile_t
         }
         return false;
     };
+    bool removed_hp_tail_snp = false;
     std::vector<snp_t> retained_snps;
     for (const auto& snp : sv.aux_snps) {
-        if (!contradicted(allele_edit_kind_t::SNP, snp.pos, snp.pos+1, std::string(1, snp.alt_base))) retained_snps.push_back(snp);
+        if (contradicted(allele_edit_kind_t::SNP, snp.pos, snp.pos+1, std::string(1, snp.alt_base))) continue;
+        if (snp_is_hp_tail_artefact(snp, chr_seq, chr_len, hp_reads, reads)) {
+            removed_hp_tail_snp = true;
+            continue;
+        }
+        retained_snps.push_back(snp);
     }
     std::vector<std::shared_ptr<sv_t>> retained_indels;
     for (const auto& indel : sv.aux_indels) {
@@ -247,6 +343,7 @@ void filter_aux_atoms(sv_t& sv, char* chr_seq, hts_pos_t chr_len, open_samFile_t
     }
     sv.aux_snps = std::move(retained_snps);
     sv.aux_indels = std::move(retained_indels);
+    return removed_hp_tail_snp;
 }
 
 std::shared_ptr<sv_t> copy_indel_atom(std::shared_ptr<sv_t> sv) {
@@ -355,26 +452,59 @@ int main(int argc, char* argv[]) {
     for (const auto& record : expanded_svs) filter_svs.push_back(record.first);
     std::stable_sort(filter_svs.begin(), filter_svs.end(), [](const std::shared_ptr<sv_t>& a, const std::shared_ptr<sv_t>& b) { return std::tie(a->chr, a->start) < std::tie(b->chr, b->start); });
 
+    std::vector<char> removed_hp_tail_snp(filter_svs.size(), false);
     bam_pool_t bam_pool(n_threads, bam_fname, reference_fname);
     ctpl::thread_pool thread_pool(n_threads);
     std::vector<std::future<void>> futures;
     for (size_t block_beg = 0; block_beg < filter_svs.size(); block_beg += 8) {
         size_t block_end = std::min(block_beg+8, filter_svs.size());
-        futures.push_back(thread_pool.push([&bam_pool, &chr_seqs, &filter_svs, &stats, block_beg, block_end](int id) {
+        futures.push_back(thread_pool.push([&bam_pool, &chr_seqs, &filter_svs, &stats, &removed_hp_tail_snp, block_beg, block_end](int id) {
             open_samFile_t* bam_file = bam_pool.get_bam_reader(id);
             for (size_t i = block_beg; i < block_end; i++) {
                 const auto& sv = filter_svs[i];
-                filter_aux_atoms(*sv, chr_seqs.get_seq(sv->chr), chr_seqs.get_len(sv->chr), *bam_file, stats);
+                removed_hp_tail_snp[i] = filter_aux_atoms(*sv, chr_seqs.get_seq(sv->chr), chr_seqs.get_len(sv->chr), *bam_file, stats);
             }
         }));
     }
     for (auto& future : futures) future.get();
 
+    std::unordered_map<std::string, size_t> hp_tail_groups;
+    for (size_t i = 0; i < filter_svs.size(); i++) {
+        if (removed_hp_tail_snp[i]) hp_tail_groups.emplace(filter_svs[i]->unique_key(), expanded_svs.size());
+    }
+    std::vector<char> dropped(expanded_svs.size(), false);
+    std::vector<char> promoted_pass(expanded_svs.size(), false);
+    if (!hp_tail_groups.empty()) {
+        for (size_t i = 0; i < expanded_svs.size(); i++) {
+            sv_t* sv = expanded_svs[i].first.get();
+            auto group = hp_tail_groups.find(sv->unique_key());
+            if (group == hp_tail_groups.end()) continue;
+            size_t& kept_idx = group->second;
+            if (kept_idx == expanded_svs.size()) {
+                kept_idx = i;
+                continue;
+            }
+            sv_t* kept = expanded_svs[kept_idx].first.get();
+            if (!kept->is_pass() && sv->is_pass()) {
+                kept->sample_info.filters.swap(sv->sample_info.filters);
+                promoted_pass[kept_idx] = true;
+            }
+            dropped[i] = true;
+        }
+    }
+
     std::vector<bcf1_t*> out_records;
-    for (const auto& record : expanded_svs) {
+    for (size_t i = 0; i < expanded_svs.size(); i++) {
+        if (dropped[i]) continue;
+        const auto& record = expanded_svs[i];
         bcf1_t* out_record = bcf_init();
         sv2bcf(hdr, out_record, record.first.get(), chr_seqs.get_seq(record.first->chr));
         copy_all_fmt(hdr, record.second, out_record);
+        // Copying FORMAT restores the original FT, so reapply PASS for a promoted record.
+        if (promoted_pass[i]) {
+            const char* pass[] = {"PASS"};
+            bcf_update_format_string(hdr, out_record, "FT", pass, 1);
+        }
         out_records.push_back(out_record);
     }
     std::stable_sort(out_records.begin(), out_records.end(), [](const bcf1_t* a, const bcf1_t* b) {

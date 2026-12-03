@@ -18,6 +18,7 @@
 #include "region_read_cache.h"
 #include "sw_utils.h"
 #include "ungapped_alignment.h"
+#include "var_utils.h"
 
 static const char HP_MISMATCH_RATE_THRESHOLDS_FILENAME[] = "hp_3p_mismatch_rate_thresholds.tsv";
 static const char HP_QUALITY_MISMATCH_RATE_THRESHOLDS_FILENAME[] = "hp_3p_quality_mismatch_rate_thresholds.tsv";
@@ -378,8 +379,6 @@ inline void recalibrate_hp_3p_tail_qualities(std::vector<hp_read_observation_t>&
         }
     }
 }
-
-const int MIN_REF_HP_LEN = 5;
 
 struct hp_run_context_t {
     hts_pos_t beg, end;
