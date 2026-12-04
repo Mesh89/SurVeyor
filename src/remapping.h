@@ -178,10 +178,10 @@ void remap_to_maxis_window(std::vector<remap_info_t>& remap_infos, remap_info_t&
 int get_strict_region_start(std::vector<remap_info_t>& ro_remap_infos, std::vector<remap_info_t>& lo_remap_infos) {
     std::vector<remap_info_t> remap_infos;
     for (remap_info_t& ri : ro_remap_infos) {
-        if (ri.left_clipped) remap_infos.push_back(ri);
+        if (ri.accepted && ri.left_clipped) remap_infos.push_back(ri);
     }
     for (remap_info_t& ri : lo_remap_infos) {
-        if (ri.left_clipped) remap_infos.push_back(ri);
+        if (ri.accepted && ri.left_clipped) remap_infos.push_back(ri);
     }
     if (remap_infos.empty()) return 0;
 
@@ -208,10 +208,10 @@ int get_strict_region_start(std::vector<remap_info_t>& ro_remap_infos, std::vect
 int get_strict_region_end(std::vector<remap_info_t>& rc_remap_infos, std::vector<remap_info_t>& lc_remap_infos) {
     std::vector<remap_info_t> remap_infos;
     for (remap_info_t& ri : rc_remap_infos) {
-        if (ri.right_clipped) remap_infos.push_back(ri);
+        if (ri.accepted && ri.right_clipped) remap_infos.push_back(ri);
     }
     for (remap_info_t& ri : lc_remap_infos) {
-        if (ri.right_clipped) remap_infos.push_back(ri);
+        if (ri.accepted && ri.right_clipped) remap_infos.push_back(ri);
     }
     if (remap_infos.empty()) return 0;
 
