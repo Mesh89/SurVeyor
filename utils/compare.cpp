@@ -4,6 +4,7 @@
 #include <set>
 #include <cmath>
 #include <mutex>
+#include <sstream>
 
 #include "../libs/cxxopts.h"
 #include "../libs/IntervalTree.h"
@@ -659,6 +660,81 @@ std::unordered_map<std::string, int> make_benchmark_match_capacity(const std::ve
 	return benchmark_match_capacity;
 }
 
+using bed_region_t = std::pair<hts_pos_t, hts_pos_t>;
+using include_bed_t = std::unordered_map<std::string, std::vector<bed_region_t>>;
+
+include_bed_t read_include_bed(const std::string& filename) {
+	std::ifstream bed_file(filename);
+	if (!bed_file.is_open()) {
+		std::cerr << "Error opening --include-bed file " << filename << std::endl;
+		exit(1);
+	}
+
+	include_bed_t regions_by_chr;
+	std::string line;
+	while (std::getline(bed_file, line)) {
+		if (!line.empty() && line.back() == '\r') line.pop_back();
+		if (line.empty() || line[0] == '#' || line.compare(0, 5, "track") == 0 || line.compare(0, 7, "browser") == 0) continue;
+
+		std::istringstream fields(line);
+		std::string chr, start_str, end_str;
+		std::getline(fields, chr, '\t');
+		std::getline(fields, start_str, '\t');
+		std::getline(fields, end_str, '\t');
+		std::istringstream start_field(start_str), end_field(end_str);
+		hts_pos_t start, end;
+		if (chr.empty() || !(start_field >> start) || !start_field.eof() || !(end_field >> end) || !end_field.eof() || start < 0 || end < start) {
+			std::cerr << "Error parsing line in --include-bed file " << filename << ": " << line << std::endl;
+			exit(1);
+		}
+		regions_by_chr[chr].emplace_back(start, end);
+	}
+
+	for (auto& chr_regions : regions_by_chr) {
+		std::vector<bed_region_t>& regions = chr_regions.second;
+		std::sort(regions.begin(), regions.end());
+		for (size_t i = 1; i < regions.size(); i++) {
+			if (regions[i].first < regions[i-1].second) {
+				std::cerr << "Error: overlapping regions on " << chr_regions.first << " in --include-bed file " << filename << std::endl;
+				exit(1);
+			}
+		}
+	}
+	return regions_by_chr;
+}
+
+bool before_bed_region_start(hts_pos_t pos, const bed_region_t& region) {
+	return pos < region.first;
+}
+
+bool inside_include_bed(sv_t* sv, const include_bed_t& regions_by_chr) {
+	auto chr_regions = regions_by_chr.find(sv->chr);
+	if (chr_regions == regions_by_chr.end()) return false;
+
+	const bcf1_t* entry = sv->vcf_entry;
+	hts_pos_t rec_start = entry->pos, rec_stop = entry->pos + entry->rlen;
+	bool is_ins = sv->svtype() == "INS";
+	const std::vector<bed_region_t>& regions = chr_regions->second;
+	auto region = std::upper_bound(regions.begin(), regions.end(), rec_start+1, before_bed_region_start);
+	// The whole-region exception can use a region starting one base after the record start.
+	for (int i = 0; i < 2 && region != regions.begin(); i++) {
+		--region;
+		hts_pos_t r_start = region->first, r_last = region->second-1;
+		if ((rec_start == r_start-1 || rec_start == r_start) && rec_stop == r_last) return true;
+		if (rec_start >= r_start && (is_ins ? rec_stop < r_last : rec_stop <= r_last)) return true;
+	}
+	return false;
+}
+
+void filter_include_bed(std::vector<std::shared_ptr<sv_t>>& svs, const include_bed_t& regions_by_chr, const char* file_type) {
+	auto kept = svs.begin();
+	for (const std::shared_ptr<sv_t>& sv : svs) {
+		if (inside_include_bed(sv.get(), regions_by_chr)) *kept++ = sv;
+	}
+	std::cerr << "Excluded " << svs.end()-kept << " variants in " << file_type << " file outside --include-bed regions." << std::endl;
+	svs.erase(kept, svs.end());
+}
+
 int main(int argc, char* argv[]) {
 
 	cxxopts::Options options("compare", "Given a VCF file with benchmark deletions and one with the called ones, reports for "
@@ -669,6 +745,7 @@ int main(int argc, char* argv[]) {
 		("called_file", "VCF file with the calls to benchmark.", cxxopts::value<std::string>())
 		("R,reference", "Reference file in fasta format.", cxxopts::value<std::string>())
 		("T,tandem-repeats", "Tandem repeat file in BED format.", cxxopts::value<std::string>())
+		("include-bed", "Only use benchmark and called SVs inside one region of this BED file (Truvari --includebed rule: the record start must be inside a region and, except for insertions, its end too).", cxxopts::value<std::string>(), "FILE")
 		("d,max_dist_precise", "Maximum distance allowed between the breakpoints of two precise variants.",
 				cxxopts::value<int>()->default_value("100"))
 		("D,max_dist_imprecise", "Maximum distance allowed between the breakpoints when at least one of the variants is imprecise.",
@@ -718,6 +795,11 @@ int main(int argc, char* argv[]) {
     benchmark_svs = read_sv_list(benchmark_fname.c_str());
     std::string called_fname = parsed_args["called_file"].as<std::string>();
 	std::vector<std::shared_ptr<sv_t>> called_svs = read_sv_list(called_fname.c_str());
+	if (parsed_args.count("include-bed")) {
+		include_bed_t regions_by_chr = read_include_bed(parsed_args["include-bed"].as<std::string>());
+		filter_include_bed(benchmark_svs, regions_by_chr, "benchmark");
+		filter_include_bed(called_svs, regions_by_chr, "called");
+	}
 	max_prec_dist = parsed_args["max_dist_precise"].as<int>();
 	max_imprec_dist = parsed_args["max_dist_imprecise"].as<int>();
 	max_repeat_dist = parsed_args["max-repeat-dist"].as<int>();
