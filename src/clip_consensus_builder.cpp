@@ -227,7 +227,7 @@ struct clip_read_cache_t {
     std::vector<uint8_t>& qualities(bam1_t* read) {
         read_data_t& data = get(read);
         if (!data.has_quals) {
-            data.quals = recalibrate_clip_read_qualities(read, config, hp_tail_quality_model, quality_cache, &data.seq, contig_seq, contig_len);
+            data.quals = recalibrate_clip_read_qualities(read, config, hp_tail_quality_model, quality_cache, &data.seq, contig_seq, contig_len, true);
             data.has_quals = true;
         }
         return data.quals;
@@ -899,7 +899,7 @@ void process_unused_read(int contig_id, bam1_t* read, const std::string& contig_
     if (svs.empty()) return;
     thread_local hp_tail_quality_table_t quality_cache;
     std::vector<uint8_t> recalibrated_quals;
-    if (!read_cache) recalibrated_quals = recalibrate_clip_read_qualities(read, config, hp_tail_quality_model, quality_cache, &read_seq, contigs.get_seq(contig_name), contigs.get_len(contig_name));
+    if (!read_cache) recalibrated_quals = recalibrate_clip_read_qualities(read, config, hp_tail_quality_model, quality_cache, &read_seq, contigs.get_seq(contig_name), contigs.get_len(contig_name), true);
     const auto& quals = read_cache ? read_cache->qualities(read) : recalibrated_quals;
     for (auto& sv : svs) {
         std::string key = sv->unique_key(false);

@@ -530,7 +530,7 @@ inline std::map<int,int> measure_hp_run_length_histogram(open_samFile_t* f, cons
 
 // Select the longest query HP (first on ties), then use the model's reference-anchored
 // interpretation only if it overlaps that run. Otherwise retain the query fallback.
-inline std::vector<uint8_t> recalibrate_clip_read_qualities(bam1_t* read, const config_t& config, const hp_tail_quality_model_t& model, hp_tail_quality_table_t& quality_cache, const std::string* decoded_seq = nullptr, char* contig_seq = nullptr, hts_pos_t contig_len = 0) {
+inline std::vector<uint8_t> recalibrate_clip_read_qualities(bam1_t* read, const config_t& config, const hp_tail_quality_model_t& model, hp_tail_quality_table_t& quality_cache, const std::string* decoded_seq = nullptr, char* contig_seq = nullptr, hts_pos_t contig_len = 0, bool run_hazard = false) {
     const uint8_t* bam_quals = bam_get_qual(read);
     std::vector<uint8_t> quals(bam_quals, bam_quals + read->core.l_qseq);
     std::replace(quals.begin(), quals.end(), uint8_t(255), uint8_t(0));
@@ -543,6 +543,7 @@ inline std::vector<uint8_t> recalibrate_clip_read_qualities(bam1_t* read, const 
     if (hp_len < MIN_REF_HP_LEN) return quals;
     bool is_reverse = bam_is_rev(read);
     int left_tail_len = hp.beg, right_tail_len = seq.length() - hp.end;
+    int ref_run_len = -1;
     if (contig_seq != nullptr) {
         hts_pos_t ref_beg = std::max<hts_pos_t>(0, read->core.pos), ref_end = std::min(contig_len, bam_endpos(read));
         // Include the complete run when the alignment starts inside it.
@@ -559,12 +560,53 @@ inline std::vector<uint8_t> recalibrate_clip_read_qualities(bam1_t* read, const 
             hp_len = info.hp_len;
             left_tail_len = anchored_beg;
             right_tail_len = seq.length() - anchored_end;
+            ref_run_len = hp_run.end - hp_run.beg;
             break;
+        }
+        if (run_hazard && ref_run_len < 0) {
+            std::vector<hts_pos_t> qpos_to_rpos(seq.length(), -1);
+            const uint32_t* cigar = bam_get_cigar(read);
+            int qpos = 0;
+            hts_pos_t rpos = read->core.pos;
+            for (uint32_t i = 0; i < read->core.n_cigar; i++) {
+                int len = bam_cigar_oplen(cigar[i]), consumes = bam_cigar_type(bam_cigar_op(cigar[i]));
+                if (consumes == 3) {
+                    for (int j = 0; j < len; j++) qpos_to_rpos[qpos + j] = rpos + j;
+                }
+                if (consumes & 1) qpos += len;
+                if (consumes & 2) rpos += len;
+            }
+            for (const hp_run_context_t& hp_run : hp_runs) {
+                if (hp_run.base != seq[hp.beg]) continue;
+                for (int pos = hp.beg; pos < hp.end; pos++) {
+                    if (qpos_to_rpos[pos] < hp_run.beg || qpos_to_rpos[pos] >= hp_run.end) continue;
+                    ref_run_len = hp_run.end - hp_run.beg;
+                    break;
+                }
+                if (ref_run_len >= 0) break;
+            }
         }
     }
     // BAM query sequence is reference-oriented: the 3' tail is left of the HP on reverse reads.
     std::vector<hp_read_observation_t> observations{{seq, quals, left_tail_len, is_reverse, 0.0, right_tail_len, std::vector<uint8_t>(bam_quals, bam_quals + read->core.l_qseq)}};
     recalibrate_hp_3p_tail_qualities(observations, hp_len, seq[hp.beg], model, quality_cache);
+    if (run_hazard && ref_run_len >= 0 && (is_reverse ? hp.end != (hts_pos_t) seq.length() : hp.beg != 0)) {
+        int base_idx = base_to_index(seq[hp.beg]);
+        if (base_idx >= 0) {
+            auto& out = observations[0].quals;
+            int sequenced_base_idx = is_reverse ? 3 - base_idx : base_idx;
+            int run_len = hp.end - hp.beg;
+            for (int i = ref_run_len + 1; i <= run_len; i++) {
+                int qpos = is_reverse ? hp.end - i : hp.beg + i - 1;
+                int raw_qual = bam_quals[qpos];
+                if (raw_qual == 255) continue;
+                std::array<int, 4> key = {sequenced_base_idx, i - 1, 1, raw_qual};
+                auto it = quality_cache.find(key);
+                if (it == quality_cache.end()) it = quality_cache.emplace(key, estimate_hp_tail_quality(key, model)).first;
+                if (it->second >= 0) out[qpos] = std::min<int>(out[qpos], it->second);
+            }
+        }
+    }
     return std::move(observations[0].quals);
 }
 
