@@ -342,11 +342,16 @@ std::vector<hts_pos_t> get_read_start_offsets(std::deque<bam1_t*>& reads, clip_r
     for (bam1_t* r : reads) {
         const std::string& r_seq = read_cache.sequence(r);
         int offset1 = get_start_offset(reads[0], r);
-        int overlap1_len = std::min(r0_seq.length()-offset1, r_seq.length());
-        int offset1_mismatches = number_of_mismatches_fast(r0_seq.c_str()+offset1, r_seq.c_str(), overlap1_len, INT32_MAX);
-        int offset1_matches = overlap1_len - offset1_mismatches;
-        int offset1_score = offset1_matches - 4*offset1_mismatches; // each mismatch costs 4 points
-        
+        auto score_offset = [&](int offset) {
+            int first = std::max(0, offset), second = std::max(0, -offset);
+            int overlap = std::min(int(r0_seq.size()) - first, int(r_seq.size()) - second);
+            if (overlap <= 0 || (offset < 0 && overlap < int(std::min(r_seq.size(), r0_seq.size()) / 2))) {
+                return INT32_MIN;
+            }
+            int mismatches = number_of_mismatches_fast(r0_seq.data() + first, r_seq.data() + second, overlap, INT32_MAX);
+            return overlap - 5 * mismatches;
+        };
+        int offset1_score = score_offset(offset1);
         int end_offset;
         if (get_unclipped_end(r) >= get_unclipped_end(reads[0])) {
             end_offset = get_end_offset(reads[0], r);
@@ -355,14 +360,7 @@ std::vector<hts_pos_t> get_read_start_offsets(std::deque<bam1_t*>& reads, clip_r
             end_offset = -get_end_offset(r, reads[0]);
         }
         int offset2 = end_offset - (r->core.l_qseq - reads[0]->core.l_qseq);
-        int offset2_score = INT32_MIN;
-        if (offset2 >= 0 && offset2 < r0_seq.length()) {
-            int overlap2_len = std::min(r0_seq.length()-offset2, r_seq.length());
-            int offset2_mismatches = number_of_mismatches_fast(r0_seq.c_str()+offset2, r_seq.c_str(), overlap2_len, INT32_MAX);
-            int offset2_matches = overlap2_len - offset2_mismatches;
-            offset2_score = offset2_matches - 4*offset2_mismatches;
-        }
-    
+        int offset2_score = score_offset(offset2);
         read_start_offsets.push_back(offset1_score >= offset2_score ? offset1 : offset2);
     }
     make_offsets_nonnegative(read_start_offsets);
@@ -767,9 +765,6 @@ std::vector<consensus_t*> build_full_consensus(std::string contig_name, std::deq
             }
         }
 
-        // accepted reads >= 3
-        for (bam1_t* r : accepted_reads) used_reads.insert(r);
-
         // rebuild consensus sequence using only accepted reads
         consensus_seq = build_full_consensus_seq(accepted_reads, false, accepted, lowq_prefix, lowq_suffix, consensus_qual, read_cache, hp_mismatch_rate_thresholds);
 
@@ -871,6 +866,7 @@ std::vector<consensus_t*> build_full_consensus(std::string contig_name, std::deq
         consensus->seq_bp_idx = seq_bp_idx;
         consensus->cigar_indel_lengths = construction_read_indel_lengths(accepted_reads);
         consensuses.push_back(consensus);
+        for (bam1_t* r : accepted_reads) used_reads.insert(r);
         clipped.swap(rejected_reads);
     }
 
