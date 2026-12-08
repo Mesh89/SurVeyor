@@ -413,10 +413,20 @@ std::vector<std::shared_ptr<sv_t>> detect_svs_from_aln(bam1_t* read, std::string
 		record_junction_remap_ref_range);
 }
 
+inline void merge_read_haplotypes(std::vector<std::shared_ptr<sv_t>>& svs, const std::vector<std::shared_ptr<sv_t>>& additional_svs) {
+	std::unordered_set<std::string> haplotype_keys;
+	for (const auto& sv : svs) haplotype_keys.insert(hpid_key(*sv));
+	for (const auto& sv : additional_svs) {
+		if (haplotype_keys.insert(hpid_key(*sv)).second) svs.push_back(sv);
+	}
+}
+
+enum class junction_remap_mode_t { sr_consensus, assembly, split_only };
+
 std::vector<std::shared_ptr<sv_t>> detect_svs_from_junction(std::string& contig_name, char* contig_seq, std::string junction_seq, std::string junction_qual,
 		hts_pos_t ref_remap_lh_start, hts_pos_t ref_remap_lh_end, hts_pos_t ref_remap_rh_start, hts_pos_t ref_remap_rh_end, 
 		StripedSmithWaterman::Aligner& aligner, int lowq_junction_prefix, int lowq_junction_suffix,
-	stats_t& stats, config_t& config, hts_pos_t contig_len = -1, hts_pos_t normalization_extend = 1000, bool split_only = false, const std::set<int>* cigar_indel_lengths = nullptr, const std::vector<hts_pair_pos_t>* assembled_contig_intervals = nullptr, bool perfect_repeat_as_insertion = false) {
+	stats_t& stats, config_t& config, junction_remap_mode_t mode, hts_pos_t contig_len = -1, hts_pos_t normalization_extend = 1000, const std::vector<hts_pair_pos_t>* assembled_contig_intervals = nullptr, bool perfect_repeat_as_insertion = false) {
 		// do not find aux SNPs in low-quality regions of the junction sequence
 
 	const int MAX_REF_REMAP_LEN = 100000;
@@ -487,7 +497,7 @@ std::vector<std::shared_ptr<sv_t>> detect_svs_from_junction(std::string& contig_
     }
 
 	// Extract full alignments independently so their AUX contexts are not shared with other candidates.
-	bool remap_windows_overlap = !split_only && overlap(ref_remap_lh_start, ref_remap_lh_end, ref_remap_rh_start, ref_remap_rh_end) > 0;
+	bool remap_windows_overlap = mode != junction_remap_mode_t::split_only && overlap(ref_remap_lh_start, ref_remap_lh_end, ref_remap_rh_start, ref_remap_rh_end) > 0;
 	StripedSmithWaterman::Alignment full_aln;
 	std::vector<std::shared_ptr<sv_t>> full_svs;
 	auto remap_full_junction = [&](hts_pos_t remap_start, hts_pos_t remap_end) {
@@ -505,7 +515,7 @@ std::vector<std::shared_ptr<sv_t>> detect_svs_from_junction(std::string& contig_
 	};
 	if (remap_windows_overlap) {
 		remap_full_junction(std::min(ref_remap_lh_start, ref_remap_rh_start), std::max(ref_remap_lh_end, ref_remap_rh_end));
-	} else if (!split_only) {
+	} else if (mode != junction_remap_mode_t::split_only) {
 		remap_full_junction(ref_remap_lh_start, ref_remap_lh_end);
 		remap_full_junction(ref_remap_rh_start, ref_remap_rh_end);
 	}
@@ -606,8 +616,8 @@ std::vector<std::shared_ptr<sv_t>> detect_svs_from_junction(std::string& contig_
 		hts_pos_t ref_span_len = right_bp - left_bp;
 		hts_pos_t alt_span_len = static_cast<hts_pos_t>(middle_part.length());
 		if (ref_span_len > alt_span_len) { // length of ALT < REF, deletion
-			// // For small deletions with non empty middle part, we may be able to obtain a simpler representation by realigning the whole junction sequence
-			if (right_bp - left_bp <= 50 && !middle_part.empty() && remap_windows_overlap) {
+			// For small deletions with non empty middle part, we may be able to obtain a simpler representation by realigning the whole junction sequence
+			if (mode == junction_remap_mode_t::assembly && right_bp - left_bp <= 50 && !middle_part.empty() && remap_windows_overlap) {
 				if (!is_clipped(full_aln, config.min_clip_len)) return full_svs;
 			}
 
@@ -618,10 +628,8 @@ std::vector<std::shared_ptr<sv_t>> detect_svs_from_junction(std::string& contig_
 			// This is because split alignments that support duplications have an unfair advantage compared to regular insertions,
 			// since the inserted sequence is also aligned to the sequence. This can lead to suboptimal duplications being called instead of correct insertions
 			// Furthermore, for complex small insertions (i.e., left bp < right bp), we can sometimes obtain a simpler representation this way
-			if ((prefix_mh_len > 0 || left_bp < right_bp) && remap_windows_overlap && middle_part.length() <= 50) {
-				hts_pos_t net_len = alt_span_len - ref_span_len;
-				bool supported_split = full_svs.empty() && cigar_indel_lengths != nullptr && (cigar_indel_lengths->count(net_len) || cigar_indel_lengths->count(-net_len));
-				if (!is_clipped(full_aln, config.min_clip_len) && !supported_split) return full_svs;
+			if (mode == junction_remap_mode_t::assembly && (prefix_mh_len > 0 || left_bp < right_bp) && remap_windows_overlap && middle_part.length() <= 50) {
+				if (!is_clipped(full_aln, config.min_clip_len)) return full_svs;
 			}
 
 			std::shared_ptr<sv_t> sv = std::make_shared<insertion_t>(contig_name, left_bp, right_bp, middle_part, nullptr, nullptr, left_part_anchor_aln, right_part_anchor_aln);
@@ -701,6 +709,10 @@ std::vector<std::shared_ptr<sv_t>> detect_svs_from_junction(std::string& contig_
 	for (auto& sv : svs) {
 		set_insertion_precision(sv, split_query_origins);
 		sv = filter_decomposed_aux_snps(sv, normalization_context, junction_seq, junction_qual, lowq_junction_prefix, lowq_junction_suffix, split_query_origins);
+	}
+	if (mode == junction_remap_mode_t::sr_consensus) {
+		merge_read_haplotypes(full_svs, svs);
+		return full_svs;
 	}
 	svs.insert(svs.end(), full_svs.begin(), full_svs.end());
     return svs;
@@ -899,12 +911,9 @@ std::vector<std::shared_ptr<sv_t>> detect_svs(std::string& contig_name, char* co
 		return std::vector<std::shared_ptr<sv_t>>();
 	}
 
-	std::set<int> cigar_indel_lengths;
-	if (rc_consensus != nullptr) cigar_indel_lengths.insert(rc_consensus->cigar_indel_lengths.begin(), rc_consensus->cigar_indel_lengths.end());
-	if (lc_consensus != nullptr) cigar_indel_lengths.insert(lc_consensus->cigar_indel_lengths.begin(), lc_consensus->cigar_indel_lengths.end());
 	std::vector<std::shared_ptr<sv_t>> svs = detect_svs_from_junction(contig_name, contig_seq, consensus_junction_seq, consensus_junction_qual, ref_remap_lh_start, 
 		ref_remap_lh_end, ref_remap_rh_start, ref_remap_rh_end, aligner, lowq_junction_prefix, lowq_junction_suffix,
-		stats, config, contig_len, stats.max_is, false, &cigar_indel_lengths);
+		stats, config, junction_remap_mode_t::sr_consensus, contig_len, stats.max_is);
 
 	// This is meant to rescue an edge case where two deletions are separated by a small island.
 	// The clip is supposed to align to the island, but the mate window may contradict that, due to mates aligning past both deletions.

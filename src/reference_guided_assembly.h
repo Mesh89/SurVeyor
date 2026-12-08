@@ -954,7 +954,7 @@ std::shared_ptr<insertion_t> detect_reference_guided_insertion_from_junction(std
 	if (remap_start >= remap_end) return NULL;
 
 	 std::vector<std::shared_ptr<sv_t>> insertions = detect_svs_from_junction(contig_name, contig_seq, junction_seq, std::string(junction_seq.length(), 'I'),
-                remap_start, remap_end, remap_start, remap_end, aligner, 0, 0, stats, config, -1, 1000, false, nullptr, &assembled_contig_intervals);
+                remap_start, remap_end, remap_start, remap_end, aligner, 0, 0, stats, config, junction_remap_mode_t::assembly, -1, 1000, &assembled_contig_intervals);
 
 	if (insertions.empty() || insertions[0]->svtype() != "INS" || insertions[0]->svsize() < config.min_assembled_ins_size) return NULL;
 

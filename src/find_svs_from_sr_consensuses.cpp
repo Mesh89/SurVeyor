@@ -64,15 +64,6 @@ struct sr_memory_cleanup_t {
 	~sr_memory_cleanup_t() { trim_sr_memory(); }
 };
 
-void merge_read_haplotypes(std::vector<std::shared_ptr<sv_t>>& svs, const std::vector<std::shared_ptr<sv_t>>& read_svs) {
-	// READ calls can carry distinct AUX SNP context for the same main event.
-	std::unordered_set<std::string> haplotype_keys;
-	for (const auto& sv : svs) haplotype_keys.insert(hpid_key(*sv));
-	for (const auto& sv : read_svs) {
-		if (haplotype_keys.insert(hpid_key(*sv)).second) svs.push_back(sv);
-	}
-}
-
 bool transfer_external_bnd_aux(const std::shared_ptr<inversion_t>& inv, const std::shared_ptr<breakend_t>& bnd_rf, const std::shared_ptr<breakend_t>& bnd_lf) {
 	std::unordered_set<std::string> snp_keys, indel_keys;
 	std::vector<snp_t> deduplicated_snps;

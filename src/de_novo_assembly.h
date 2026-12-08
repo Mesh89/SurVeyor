@@ -590,7 +590,7 @@ std::shared_ptr<sv_t> detect_de_novo_insertion_from_junction(std::string& contig
 	int extend = 2*(junction_seq.length()-(junction_seq.find('-') != std::string::npos));
 	int remap_region_start = std::max(0, int(std::min(r_cluster->end, l_cluster->start)-extend));
 	int remap_region_end = std::min(int(std::max(r_cluster->end, l_cluster->start)+extend), int(contigs.get_len(contig_name))-1);
-	std::vector<std::shared_ptr<sv_t>> svs = detect_svs_from_junction(contig_name, contigs.get_seq(contig_name), junction_seq, std::string(junction_seq.length(), 'I'), remap_region_start, remap_region_end, remap_region_start, remap_region_end, aligner_to_base, 0, 0, stats, config, -1, 1000, false, nullptr, nullptr, true);
+	std::vector<std::shared_ptr<sv_t>> svs = detect_svs_from_junction(contig_name, contigs.get_seq(contig_name), junction_seq, std::string(junction_seq.length(), 'I'), remap_region_start, remap_region_end, remap_region_start, remap_region_end, aligner_to_base, 0, 0, stats, config, junction_remap_mode_t::assembly, -1, 1000, nullptr, true);
 	for (std::shared_ptr<sv_t> sv : svs) {
 		if (sv->svtype() == "INS" && sv->svsize() >= config.min_assembled_ins_size) {
 			return finalize_de_novo_insertion_from_junction(sv, junction_seq, r_cluster, l_cluster, mateseqs, matequals, config);
@@ -649,7 +649,7 @@ std::shared_ptr<sv_t> detect_de_novo_insertion(std::string& contig_name, chr_seq
 	StripedSmithWaterman::Alignment aln;
 	std::string full_assembled_seq;
 	std::vector<std::shared_ptr<sv_t>> svs = detect_svs_from_junction(contig_name, contig_seq, assembled_sequence, std::string(assembled_sequence.length(), 'I'), remap_region_start, remap_region_end, 
-		remap_region_start, remap_region_end, aligner_to_base, 0, 0, stats, config, -1, 1000, false, nullptr, nullptr, true);
+		remap_region_start, remap_region_end, aligner_to_base, 0, 0, stats, config, junction_remap_mode_t::assembly, -1, 1000, nullptr, true);
 	std::shared_ptr<sv_t> chosen_ins = NULL;
 	for (std::shared_ptr<sv_t> sv : svs) {
 		if (sv->svtype() == "INS" && sv->svsize() >= config.min_assembled_ins_size) {
@@ -676,7 +676,7 @@ std::shared_ptr<sv_t> detect_de_novo_insertion(std::string& contig_name, chr_seq
 			remap_region_start = std::max(0, remap_region_start);
 			remap_region_end = std::max(r_cluster->end, l_cluster->start)+extend;
 			remap_region_end = std::min(remap_region_end, contig_len-1);
-			std::vector<std::shared_ptr<sv_t>> svs = detect_svs_from_junction(contig_name, contig_seq, merged, std::string(merged.length(), 'I'), remap_region_start, remap_region_end, remap_region_start, remap_region_end, aligner_to_base, 0, 0, stats, config, -1, 1000, false, nullptr, nullptr, true);
+			std::vector<std::shared_ptr<sv_t>> svs = detect_svs_from_junction(contig_name, contig_seq, merged, std::string(merged.length(), 'I'), remap_region_start, remap_region_end, remap_region_start, remap_region_end, aligner_to_base, 0, 0, stats, config, junction_remap_mode_t::assembly, -1, 1000, nullptr, true);
 			for (std::shared_ptr<sv_t> sv : svs) {
 				if (sv->svtype() == "INS" && sv->svsize() >= config.min_assembled_ins_size) {
 					chosen_ins = sv;
@@ -695,9 +695,9 @@ std::shared_ptr<sv_t> detect_de_novo_insertion(std::string& contig_name, chr_seq
 		if (remap_region_end >= contig_len) remap_region_end = contig_len-1;
 
 		std::vector<std::shared_ptr<sv_t>> svs1 = detect_svs_from_junction(contig_name, contig_seq, assembled_sequence + "-" + assembled_sequences[1], std::string(assembled_sequence.length() + 1 + assembled_sequences[1].length(), 'I'),
-			remap_region_start, remap_region_end, remap_region_start, remap_region_end, aligner_to_base, 0, 0, stats, config);
+			remap_region_start, remap_region_end, remap_region_start, remap_region_end, aligner_to_base, 0, 0, stats, config, junction_remap_mode_t::assembly);
 		std::vector<std::shared_ptr<sv_t>> svs2 = detect_svs_from_junction(contig_name, contig_seq, assembled_sequences[1] + "-" + assembled_sequence, std::string(assembled_sequences[1].length() + 1 + assembled_sequence.length(), 'I'),
-			remap_region_start, remap_region_end, remap_region_start, remap_region_end, aligner_to_base, 0, 0, stats, config);
+			remap_region_start, remap_region_end, remap_region_start, remap_region_end, aligner_to_base, 0, 0, stats, config, junction_remap_mode_t::assembly);
 		bool sv1_is_ins = !svs1.empty() && svs1[0]->svtype() == "INS" && svs1[0]->svsize() >= config.min_assembled_ins_size;
 		bool sv2_is_ins = !svs2.empty() && svs2[0]->svtype() == "INS" && svs2[0]->svsize() >= config.min_assembled_ins_size;
 		if (sv1_is_ins && !sv2_is_ins) {
@@ -721,7 +721,7 @@ std::shared_ptr<sv_t> detect_de_novo_insertion(std::string& contig_name, chr_seq
 		remap_region_start = std::max(0, remap_region_start);
 		remap_region_end = std::max(r_cluster->end, l_cluster->start)+extend;
 		remap_region_end = std::min(remap_region_end, contig_len-1);
-		std::vector<std::shared_ptr<sv_t>> svs = detect_svs_from_junction(contig_name, contig_seq, assembled_sequences[1], std::string(assembled_sequences[1].length(), 'I'), remap_region_start, remap_region_end, remap_region_start, remap_region_end, aligner_to_base, 0, 0, stats, config, -1, 1000, false, nullptr, nullptr, true);
+		std::vector<std::shared_ptr<sv_t>> svs = detect_svs_from_junction(contig_name, contig_seq, assembled_sequences[1], std::string(assembled_sequences[1].length(), 'I'), remap_region_start, remap_region_end, remap_region_start, remap_region_end, aligner_to_base, 0, 0, stats, config, junction_remap_mode_t::assembly, -1, 1000, nullptr, true);
 		for (std::shared_ptr<sv_t> sv : svs) {
 			if (sv->svtype() == "INS" && sv->svsize() >= config.min_assembled_ins_size) {
 				chosen_ins = sv;

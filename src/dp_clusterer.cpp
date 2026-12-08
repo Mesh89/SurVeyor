@@ -311,7 +311,7 @@ void refine_dp_dels(std::vector<std::shared_ptr<deletion_t>>& deletions, std::st
 				if (left_side) split_lh = {read->core.pos, bam_endpos(read.get())};
 				else split_rh = {read->core.pos, bam_endpos(read.get())};
 				std::vector<std::shared_ptr<sv_t>> svs = detect_svs_from_junction(contig_name, contig_seq, seq, qual, split_lh.beg, split_lh.end, split_rh.beg, split_rh.end, 
-					aligner, 0, 0, stats, config, contig_len, stats.max_is, true);
+					aligner, 0, 0, stats, config, junction_remap_mode_t::split_only, contig_len, stats.max_is);
 				if (svs.empty() || svs[0]->svtype() != "DEL") continue;
 				if (svs[0]->left_anchor_aln->best_score < config.min_clip_len || svs[0]->right_anchor_aln->best_score < config.min_clip_len) continue;
 				int split_score = svs[0]->left_anchor_aln->best_score + svs[0]->right_anchor_aln->best_score;
