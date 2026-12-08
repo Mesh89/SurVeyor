@@ -81,6 +81,7 @@ const std::vector<std::string>& default_feature_names() {
         "ADJ_HP_LEN", "ADJ_HP_EXPOSED_ALT_SHARE", "ADJ_HP_CLEAN_ALT_FRAC",
         "OTHER1_SAME_UNIT",
         "OTHER1_POS_DIST", "OTHER2_POS_DIST",
+        "SAME_EDIT_FRAC1", "SAME_EDIT_FRAC2", "OAR1OVL_FRAC", "OAR2OVL_FRAC",
     };
     return names;
 }
@@ -601,6 +602,21 @@ std::vector<double> record_to_features(bcf_hdr_t* hdr, bcf1_t* record, const sta
     add_base_count_features(features, get_info_numbers(hdr, record, "INS_PREFIX_BASE_COUNT"), "INS_PREFIX_", "MAX_INS_PREFIX_BASE_COUNT_RATIO");
     add_base_count_features(features, get_info_numbers(hdr, record, "INS_SUFFIX_BASE_COUNT"), "INS_SUFFIX_", "MAX_INS_SUFFIX_BASE_COUNT_RATIO");
     features["TD"] = get_format_number(hdr, record, "TD", 0);
+
+    // Use raw FORMAT counts from each breakpoint and propagate missing operands as NaN.
+    bool too_deep = features["TD"] == 1;
+    for (int bp = 1; bp <= 2; bp++) {
+        std::string n = std::to_string(bp), oar_tag = "OAR"+n;
+        double raw_ar = get_format_number(hdr, record, ("AR"+n).c_str(), NAN_VALUE);
+        double raw_rr = get_format_number(hdr, record, ("RR"+n).c_str(), NAN_VALUE);
+        double raw_oar = get_format_number(hdr, record, oar_tag.c_str(), NAN_VALUE);
+        double raw_orr = get_format_number(hdr, record, ("ORR"+n).c_str(), NAN_VALUE);
+        double same_edit = get_format_number(hdr, record, (oar_tag+"OVLID").c_str(), NAN_VALUE);
+        double overlap = get_format_number(hdr, record, (oar_tag+"OVL").c_str(), NAN_VALUE);
+        double total = raw_ar+raw_rr+raw_oar-raw_orr;
+        features["SAME_EDIT_FRAC"+n] = too_deep || total == 0 ? NAN_VALUE : (raw_ar+same_edit)/total;
+        features[oar_tag+"OVL_FRAC"] = too_deep || raw_oar == 0 ? NAN_VALUE : overlap/raw_oar;
+    }
 
     double ar1 = get_alt_count_number(hdr, record, "AR1", 0), ar1c = get_alt_count_number(hdr, record, "AR1C", 0), ar1chq = get_alt_count_number(hdr, record, "AR1CHQ", 0);
     double ar1ce = get_alt_count_number(hdr, record, "AR1CE", 0), ar1cehq = get_alt_count_number(hdr, record, "AR1CEHQ", 0), ar1e = get_alt_count_number(hdr, record, "AR1E", 0), ar1ehq = get_alt_count_number(hdr, record, "AR1EHQ", 0);
