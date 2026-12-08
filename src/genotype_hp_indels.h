@@ -963,47 +963,15 @@ inline void genotype_hp_indels_group(std::vector<sv_t*>& hp_indels, hts_pair_pos
         if (!hp_read_info.rescued) ref_good_reads_non_rescued[allele_idx].push_back(hp_read_info.read);
     };
 
-    std::vector<int> cluster_allele_idxs;
-    for (const hp_allele_cluster_t& cluster : clusters) {
-        cluster_allele_idxs.push_back(cluster.allele_idx);
-    }
-
-    // For each read assigned outside this HP group, check whether it belongs to the reference allele.
-    // If it does, increment RR and ORR counts for all indels in this group.
-    for (const hp_read_info_t& hp_read_info : hp_read_infos_assigned_outside_group) {
-        int allele_idx = nearest_hp_allele_idx(hp_read_info.hp_len, hp_read_info.read.seq, alt_alleles, alt_allele_lens, hp_run_lens, aligner, &cluster_allele_idxs);
-        if (allele_idx == -1) continue;
-
-        bool is_ref_allele = allele_idx == hp_run_lens.size() - 1;
-        if (is_ref_allele) {
-            for (int i = 0; i < hp_indels.size(); i++) {
-                add_ref_support(i, hp_read_info);
-            }
-        } else {
+    for (const auto* reads : {&hp_read_infos, &hp_read_infos_assigned_outside_group}) {
+        for (const hp_read_info_t& hp_read_info : *reads) {
             std::string read_name = read_name_with_suffix(hp_read_info.read);
-            auto assignment_it = evidence_map->read_assignments.find(read_name);
-            if (assignment_it == evidence_map->read_assignments.end()) continue;
-            const std::vector<uint32_t>* supporting_vid_idxs = evidence_map->get_assigned_vid_idxs(read_name);
-            std::lock_guard<std::mutex> lock(evidence_map->other_read_support_mtx);
-            auto associations_it = evidence_map->read_alt_associations.find(read_name);
-            bool consistent = associations_it != evidence_map->read_alt_associations.end() && associations_it->second.consistent;
-            bool hq = associations_it != evidence_map->read_alt_associations.end() && associations_it->second.hq;
-            bool exact = associations_it != evidence_map->read_alt_associations.end() && associations_it->second.exact;
-            for (sv_t* target_hp_indel : hp_indels) {
-                bool already_recorded = false;
-                for (const evidence_map_t::read_alt_association_t& association : evidence_map->get_read_alt_associations(read_name)) {
-                    if (association.sv == target_hp_indel && association.bp == 1) {
-                        already_recorded = true;
-                        break;
-                    }
+            for (int i = 0; i < hp_indels.size(); i++) {
+                if (evidence_map->is_read_ref(read_name, hp_indels[i], 1)) add_ref_support(i, hp_read_info);
+                if (evidence_map->is_read_er(read_name, hp_indels[i])) {
+                    hp_indels[i]->sample_info.alt_ref_equal_reads++;
+                    if (hp_read_info.read.mate_mapq >= config.high_confidence_mapq) hp_indels[i]->sample_info.alt_ref_equal_reads_highmq++;
                 }
-                if (already_recorded || target_hp_indel->sample_info.too_deep) continue;
-                target_hp_indel->sample_info.oar_bp1_reads++;
-                target_hp_indel->sample_info.oar_bp1_reads_by_hpid[assignment_it->second.hpid]++;
-                if (supporting_vid_idxs) for (uint32_t vid_idx : *supporting_vid_idxs) target_hp_indel->sample_info.oar_bp1_reads_by_vid[evidence_map->get_sv_id(vid_idx)]++;
-                if (consistent) target_hp_indel->sample_info.oar_bp1_consistent_reads++;
-                if (consistent && hq) target_hp_indel->sample_info.oar_bp1_consistent_hq_reads++;
-                if (consistent && exact) target_hp_indel->sample_info.oar_bp1_exact_reads++;
             }
         }
     }
@@ -1044,7 +1012,7 @@ inline void genotype_hp_indels_group(std::vector<sv_t*>& hp_indels, hts_pair_pos
         }
 
         int ref_allele_idx = hp_run_lens.size() - 1;
-        bool is_ref_allele = allele_cluster.allele_idx == ref_allele_idx;
+        if (allele_cluster.allele_idx == ref_allele_idx) continue;
 
         for (int best_allele_idx : best_allele_idxs) {
             std::vector<bool> is_exact_match;
@@ -1052,27 +1020,15 @@ inline void genotype_hp_indels_group(std::vector<sv_t*>& hp_indels, hts_pair_pos
                 bool hp_len_match = hp_read_info.hp_len == hp_run_lens[best_allele_idx];
                 // For HP ALT alleles, AR1E reflects an exact HP-length match; indels
                 // outside the HP run do not disqualify the read from the E count.
-                bool exact_match = hp_len_match && (!is_ref_allele || !hp_read_info.hp_run_extends_into_3p_tail);
-                is_exact_match.push_back(exact_match);
+                is_exact_match.push_back(hp_len_match);
             }
 
-            if (is_ref_allele) {
-                // Cluster best matches the reference allele
-                for (int i = 0; i < hp_indels.size(); i++) {
-                    for (const hp_read_info_t& hp_read_info : cluster) {
-                        add_ref_support(i, hp_read_info);
-                    }
-                }
-            } else {
-                // Cluster best matches an indel allele, so assign its reads to that allele
-                alt_assigned_hp_read_infos[best_allele_idx].insert(alt_assigned_hp_read_infos[best_allele_idx].end(), cluster.begin(), cluster.end());
-                alt_all_reads[best_allele_idx].insert(alt_all_reads[best_allele_idx].end(), all_reads.begin(), all_reads.end());
-                alt_good_reads[best_allele_idx].insert(alt_good_reads[best_allele_idx].end(), good_reads.begin(), good_reads.end());
-                alt_good_reads_non_rescued[best_allele_idx].insert(alt_good_reads_non_rescued[best_allele_idx].end(), good_reads_non_rescued.begin(), good_reads_non_rescued.end());
-                alt_is_consistent[best_allele_idx].insert(alt_is_consistent[best_allele_idx].end(), is_consistent_read.begin(), is_consistent_read.end());
-                alt_is_exact_match[best_allele_idx].insert(alt_is_exact_match[best_allele_idx].end(), is_exact_match.begin(), is_exact_match.end());
-
-            }
+            alt_assigned_hp_read_infos[best_allele_idx].insert(alt_assigned_hp_read_infos[best_allele_idx].end(), cluster.begin(), cluster.end());
+            alt_all_reads[best_allele_idx].insert(alt_all_reads[best_allele_idx].end(), all_reads.begin(), all_reads.end());
+            alt_good_reads[best_allele_idx].insert(alt_good_reads[best_allele_idx].end(), good_reads.begin(), good_reads.end());
+            alt_good_reads_non_rescued[best_allele_idx].insert(alt_good_reads_non_rescued[best_allele_idx].end(), good_reads_non_rescued.begin(), good_reads_non_rescued.end());
+            alt_is_consistent[best_allele_idx].insert(alt_is_consistent[best_allele_idx].end(), is_consistent_read.begin(), is_consistent_read.end());
+            alt_is_exact_match[best_allele_idx].insert(alt_is_exact_match[best_allele_idx].end(), is_exact_match.begin(), is_exact_match.end());
         }
 
     }
@@ -1084,32 +1040,6 @@ inline void genotype_hp_indels_group(std::vector<sv_t*>& hp_indels, hts_pair_pos
             bool hq = read.mate_mapq >= config.high_confidence_mapq;
             bool exact = alt_is_exact_match[i][j];
             evidence_map->record_assigned_alt_read(hp_indels[i], read, consistent, hq, exact);
-            if (reassigns_evidence(evidence_mode)) {
-                std::string read_name = read_name_with_suffix(read);
-                auto assignment_it = evidence_map->read_assignments.find(read_name);
-                if (assignment_it == evidence_map->read_assignments.end() || assignment_it->second.hpid != hp_indels[i]->hpid) continue;
-                const std::vector<uint32_t>* supporting_vid_idxs = evidence_map->get_assigned_vid_idxs(read_name);
-                std::lock_guard<std::mutex> lock(evidence_map->other_read_support_mtx);
-                for (sv_t* target_hp_indel : hp_indels) {
-                    auto target_vid_it = evidence_map->sv_id_to_idx.find(remove_svid_dup_suffix(target_hp_indel->id));
-                    bool target_is_selected = target_vid_it != evidence_map->sv_id_to_idx.end() && supporting_vid_idxs && std::binary_search(supporting_vid_idxs->begin(), supporting_vid_idxs->end(), target_vid_it->second);
-                    if (target_is_selected) continue;
-                    bool already_recorded = false;
-                    for (const evidence_map_t::read_alt_association_t& association : evidence_map->get_read_alt_associations(read_name)) {
-                        if (association.sv == target_hp_indel && association.bp == 1 && target_hp_indel->hpid != assignment_it->second.hpid) {
-                            already_recorded = true;
-                            break;
-                        }
-                    }
-                    if (already_recorded || target_hp_indel->sample_info.too_deep) continue;
-                    target_hp_indel->sample_info.oar_bp1_reads++;
-                    target_hp_indel->sample_info.oar_bp1_reads_by_hpid[assignment_it->second.hpid]++;
-                    if (supporting_vid_idxs) for (uint32_t vid_idx : *supporting_vid_idxs) target_hp_indel->sample_info.oar_bp1_reads_by_vid[evidence_map->get_sv_id(vid_idx)]++;
-                    if (consistent) target_hp_indel->sample_info.oar_bp1_consistent_reads++;
-                    if (consistent && hq) target_hp_indel->sample_info.oar_bp1_consistent_hq_reads++;
-                    if (consistent && exact) target_hp_indel->sample_info.oar_bp1_exact_reads++;
-                }
-            }
         }
 
         set_bp_consensus_info(hp_indels[i]->sample_info.alt_bp1.reads_info, alt_all_reads[i], alt_is_consistent[i], alt_is_exact_match[i], 0.0, 0.0);

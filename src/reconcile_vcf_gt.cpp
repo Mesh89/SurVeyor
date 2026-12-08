@@ -87,8 +87,8 @@ void copy_all_format_to_base(bcf_hdr_t* base_hdr, htsFile* base_fp, const std::u
             }
             free(gt);
 
-            // An unavailable new seed must not retain a stale length from the base record.
-            for (const char* key : {"TAL", "TAL2"}) {
+            // Clear stale seed lengths and OAR values absent from the genotype record.
+            for (const char* key : {"TAL", "TAL2", "OAR1OVL", "OAR1NONOVL", "OAR1OVLID", "OAR1OVLDIFF", "OAR2", "OAR2OVL", "OAR2NONOVL", "OAR2OVLID", "OAR2OVLDIFF"}) {
                 if (bcf_get_fmt(gt_hdr, gt_record, key) == nullptr) bcf_update_format_int32(out_hdr, b, key, NULL, 0);
             }
             bcf_fmt_t* fmt = gt_record->d.fmt;

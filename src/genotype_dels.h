@@ -107,15 +107,11 @@ struct del_read_evidence_t {
     std::vector<bool> alt_spans_bp1, alt_spans_bp2;
     std::vector<std::string> er_read_names;
     int er = 0, er_hq = 0;
-    bool too_deep = false;
 };
 
 del_read_evidence_t collect_cached_del_read_evidence(deletion_t* del, open_samFile_t* bam_file, int del_start, int del_end, const del_read_alignment_targets_t& targets, stats_t& stats, config_t& config, evidence_map_t* evidence_map) {
     del_read_evidence_t result;
-    if (del->sample_info.too_deep) {
-        result.too_deep = true;
-        return result;
-    }
+    if (del->sample_info.too_deep) return result;
 
     std::stringstream l_region, r_region;
     l_region << del->chr << ":" << targets.alt_start << "-" << targets.ref_bp1_end;
@@ -156,16 +152,16 @@ del_read_evidence_t collect_cached_del_read_evidence(deletion_t* del, open_samFi
         if (cached_er_read) {
             result.er++;
             if (read->core.qual >= config.high_confidence_mapq) result.er_hq++;
-        } else if (cached_alt_read) {
+        }
+        if (cached_alt_read) {
             result.alt_reads.push_back(std::shared_ptr<bam1_t>(bam_dup1(read), bam_destroy1));
             result.alt_scores.push_back(0);
             result.alt_positions.push_back(cached_alt_pos);
             result.alt_spans_bp1.push_back(cached_alt_bp1_pos >= 0);
             result.alt_spans_bp2.push_back(cached_alt_bp2_pos >= 0);
-        } else {
-            if (cached_ref_bp1_read) result.ref_bp1_reads.push_back(std::shared_ptr<bam1_t>(bam_dup1(read), bam_destroy1));
-            if (cached_ref_bp2_read) result.ref_bp2_reads.push_back(std::shared_ptr<bam1_t>(bam_dup1(read), bam_destroy1));
         }
+        if (cached_ref_bp1_read) result.ref_bp1_reads.push_back(std::shared_ptr<bam1_t>(bam_dup1(read), bam_destroy1));
+        if (cached_ref_bp2_read) result.ref_bp2_reads.push_back(std::shared_ptr<bam1_t>(bam_dup1(read), bam_destroy1));
     }
 
     free(regions[0]);
@@ -242,7 +238,7 @@ void write_aligned_del_read_evidence(deletion_t* del, open_samFile_t* bam_file, 
             if (ref_bp2_better) {
                 ref_bp2_reads.push_back(row.read);
             }
-        } else {
+        } else if (ref_aln_score == alt_aln.sw_score) {
             er_read_names.push_back(read_name_with_suffix(read));
         }
     };
@@ -343,7 +339,6 @@ inline void genotype_del(deletion_t* del, open_samFile_t* bam_file, IntervalTree
     std::vector<int>& alt_better_read_scores = read_evidence.alt_scores;
     del->sample_info.alt_ref_equal_reads = read_evidence.er;
     del->sample_info.alt_ref_equal_reads_highmq = read_evidence.er_hq;
-    if (read_evidence.too_deep) evidence_map->clear_other_read_support_for_too_deep(del->sample_info);
 
 
     sv_consensus_cache::session_t consensus_cache(del, {{alt_seq, alt_better_reads, sv_consensus_cache::BOTH_ANCHORS}, {ref_bp1_seq, ref_bp1_better_seqs}, {ref_bp2_seq, ref_bp2_better_seqs}});

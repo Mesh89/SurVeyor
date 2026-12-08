@@ -304,6 +304,8 @@ struct sv_t {
         bp_pairs_info_t bp1_stray_pairs, bp2_stray_pairs; // pairs that are discordant and yet do not support the SV
 
         int oar_bp1_reads = 0, oar_bp2_reads = 0;
+        int oar_bp1_overlapping_reads = 0, oar_bp2_overlapping_reads = 0;
+        int oar_bp1_identical_reads = 0, oar_bp2_identical_reads = 0;
         int oar_bp1_consistent_reads = 0, oar_bp2_consistent_reads = 0;
         int oar_bp1_consistent_hq_reads = 0, oar_bp2_consistent_hq_reads = 0;
         int oar_bp1_exact_reads = 0, oar_bp2_exact_reads = 0;
@@ -312,13 +314,30 @@ struct sv_t {
         int orr_bp1_consistent_hq_reads = 0, orr_bp2_consistent_hq_reads = 0;
         int orr_bp1_exact_reads = 0, orr_bp2_exact_reads = 0;
 
-        // Number of reads assigned away to each destination haplotype, separately by ALT breakpoint.
+        // Raw OAR votes by owner, including reads shared with RR.
         std::unordered_map<int, int> oar_bp1_reads_by_hpid;
         std::unordered_map<int, int> oar_bp2_reads_by_hpid;
-
-        // Number of reads attributed to each best-scoring variant within the selected destination haplotype.
         std::unordered_map<std::string, int> oar_bp1_reads_by_vid;
         std::unordered_map<std::string, int> oar_bp2_reads_by_vid;
+
+        // Votes from the RR overlap, subtracted for competitor ranking.
+        std::unordered_map<int, int> orr_bp1_reads_by_hpid;
+        std::unordered_map<int, int> orr_bp2_reads_by_hpid;
+        std::unordered_map<std::string, int> orr_bp1_reads_by_vid;
+        std::unordered_map<std::string, int> orr_bp2_reads_by_vid;
+
+        void reset_other_read_support() {
+            oar_bp1_reads = oar_bp2_reads = orr_bp1_reads = orr_bp2_reads = 0;
+            oar_bp1_overlapping_reads = oar_bp2_overlapping_reads = 0;
+            oar_bp1_identical_reads = oar_bp2_identical_reads = 0;
+            oar_bp1_consistent_reads = oar_bp2_consistent_reads = orr_bp1_consistent_reads = orr_bp2_consistent_reads = 0;
+            oar_bp1_consistent_hq_reads = oar_bp2_consistent_hq_reads = orr_bp1_consistent_hq_reads = orr_bp2_consistent_hq_reads = 0;
+            oar_bp1_exact_reads = oar_bp2_exact_reads = orr_bp1_exact_reads = orr_bp2_exact_reads = 0;
+            oar_bp1_reads_by_hpid.clear(); oar_bp2_reads_by_hpid.clear();
+            oar_bp1_reads_by_vid.clear(); oar_bp2_reads_by_vid.clear();
+            orr_bp1_reads_by_hpid.clear(); orr_bp2_reads_by_hpid.clear();
+            orr_bp1_reads_by_vid.clear(); orr_bp2_reads_by_vid.clear();
+        }
 
         int alt_ref_equal_reads = 0, alt_ref_equal_reads_highmq = 0;
         consensus_alignment_metrics_t alt_consensus1_metrics, alt_consensus2_metrics;

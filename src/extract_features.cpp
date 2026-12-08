@@ -91,8 +91,7 @@ struct alt_read_metrics_t {
     bool hp_genotyped;
     std::string chrom;
     int64_t start, stop;
-    double rr1, rr2, rr1c, rr2c, rr1e, rr2e;
-    double oar1, oar2, oar1c, oar2c, oar1e, oar2e;
+    double nar1, nar2, nar1c, nar2c, nar1e, nar2e;
     double xaas_xars_diff_to_len;
     bool has_extension_evidence;
     double aas_ars_diff_to_len;
@@ -182,6 +181,13 @@ std::vector<double> get_format_numbers(bcf_hdr_t* hdr, bcf1_t* record, const cha
 
 double get_format_number(bcf_hdr_t* hdr, bcf1_t* record, const char* key, double default_value, double norm_factor = 1.0) {
     return get_format_numbers(hdr, record, key, {default_value})[0]/norm_factor;
+}
+
+bool has_legacy_orr_counts(const bcf_hdr_t* hdr) {
+    bcf_hrec_t* line = bcf_hdr_get_hrec(hdr, BCF_HL_FMT, "ID", "ORR1", NULL);
+    if (line == NULL) return false;
+    int idx = bcf_hrec_find_key(line, "Description");
+    return idx >= 0 && std::strstr(line->vals[idx], "supporting breakpoint 1 of the REF allele of this SV that also support another variant") != NULL;
 }
 
 std::vector<double> get_format_numbers(bcf_hdr_t* hdr, bcf1_t* record, const char* key, std::initializer_list<double> defaults) {
@@ -506,9 +512,9 @@ selected_alt_read_metrics_t select_alt_read_metrics_for_oar_vids(bcf_hdr_t* hdr,
         return a.second < b.second;
     };
     const alt_read_metrics_t* selected = std::min_element(candidates.begin(), candidates.end(), better)->first;
-    double min_ar_over_nar = std::min(selected->ar1/std::max(1.0, selected->ar1+selected->oar1+selected->rr1), selected->ar2/std::max(1.0, selected->ar2+selected->oar2+selected->rr2));
-    double min_arc_over_narc = std::min(selected->ar1c/std::max(1.0, selected->ar1c+selected->oar1c+selected->rr1c), selected->ar2c/std::max(1.0, selected->ar2c+selected->oar2c+selected->rr2c));
-    double min_are_over_nare = std::min(selected->ar1e/std::max(1.0, selected->ar1e+selected->oar1e+selected->rr1e), selected->ar2e/std::max(1.0, selected->ar2e+selected->oar2e+selected->rr2e));
+    double min_ar_over_nar = std::min(selected->ar1/std::max(1.0, selected->ar1+selected->nar1), selected->ar2/std::max(1.0, selected->ar2+selected->nar2));
+    double min_arc_over_narc = std::min(selected->ar1c/std::max(1.0, selected->ar1c+selected->nar1c), selected->ar2c/std::max(1.0, selected->ar2c+selected->nar2c));
+    double min_are_over_nare = std::min(selected->ar1e/std::max(1.0, selected->ar1e+selected->nar1e), selected->ar2e/std::max(1.0, selected->ar2e+selected->nar2e));
     return {selected->ar(bp_idx), selected->arc(bp_idx), selected->archq(bp_idx), selected->are(bp_idx), (double)selected->hp_genotyped, std::min(selected->ar1chq, selected->ar2chq), min_ar_over_nar, min_arc_over_narc, min_are_over_nare, selected->has_extension_evidence ? selected->xaas_xars_diff_to_len : NAN_VALUE, selected->has_assembly_evidence ? selected->aas_ars_diff_to_len : NAN_VALUE, &selected->repeat_unit, true, selected->start};
 }
 
@@ -655,7 +661,7 @@ std::vector<double> record_to_features(bcf_hdr_t* hdr, bcf1_t* record, const sta
     // OAR C/CHQ/E classify the target's shared reads relative to their assigned donors.
     double oar1 = get_format_number(hdr, record, "OAR1", 0), oar1c = get_format_number(hdr, record, "OAR1C", 0), oar1chq = get_format_number(hdr, record, "OAR1CHQ", 0), oar1e = get_format_number(hdr, record, "OAR1E", 0), oar1max = get_format_number(hdr, record, "OAR1MAX", 0);
     double oar2 = get_format_number(hdr, record, "OAR2", 0), oar2c = get_format_number(hdr, record, "OAR2C", 0), oar2chq = get_format_number(hdr, record, "OAR2CHQ", 0), oar2e = get_format_number(hdr, record, "OAR2E", 0), oar2max = get_format_number(hdr, record, "OAR2MAX", 0);
-    if (!has_ar2) other2 = other1, oar2 = oar1, oar2c = oar1c, oar2chq = oar1chq, oar2e = oar1e, oar2max = oar1max;
+    if (!has_format(hdr, record, "OAR2")) other2 = other1, oar2 = oar1, oar2c = oar1c, oar2chq = oar1chq, oar2e = oar1e, oar2max = oar1max;
     features["OTHER_HP_GENOTYPED"] = std::max(other1.hp_genotyped, other2.hp_genotyped);
     for (int bp = 1; bp <= 2; bp++) {
         selected_alt_read_metrics_t other = bp == 1 ? other1 : other2;
@@ -672,9 +678,10 @@ std::vector<double> record_to_features(bcf_hdr_t* hdr, bcf1_t* record, const sta
         features["OAR"+n+"C"] = piecewise_normalise(oarc, min_depth, max_depth); features["OAR"+n+"CHQ"] = piecewise_normalise(oarchq, min_depth, max_depth); features["OAR"+n+"C_HQ_RATIO"] = oarchq/std::max(1.0, oarc); features["OAR"+n+"E"] = piecewise_normalise(oare, min_depth, max_depth);
     }
 
-    double orr1 = get_format_number(hdr, record, "ORR1", 0), orr1c = get_format_number(hdr, record, "ORR1C", 0), orr1e = get_format_number(hdr, record, "ORR1E", 0);
-    double orr2 = get_format_number(hdr, record, "ORR2", 0), orr2c = get_format_number(hdr, record, "ORR2C", 0), orr2e = get_format_number(hdr, record, "ORR2E", 0);
-    if (!has_format(hdr, record, "ORR2")) orr2 = orr1, orr2c = orr1c, orr2e = orr1e;
+    double orr1 = get_format_number(hdr, record, "ORR1", 0), orr1c = get_format_number(hdr, record, "ORR1C", 0), orr1chq = get_format_number(hdr, record, "ORR1CHQ", 0), orr1e = get_format_number(hdr, record, "ORR1E", 0);
+    double orr2 = get_format_number(hdr, record, "ORR2", 0), orr2c = get_format_number(hdr, record, "ORR2C", 0), orr2chq = get_format_number(hdr, record, "ORR2CHQ", 0), orr2e = get_format_number(hdr, record, "ORR2E", 0);
+    bool legacy_orr = has_legacy_orr_counts(hdr);
+    if (!has_format(hdr, record, "ORR2")) orr2 = orr1, orr2c = orr1c, orr2chq = orr1chq, orr2e = orr1e;
     double rr1 = get_format_number(hdr, record, "RR1", 0), rr1c = get_format_number(hdr, record, "RR1C", 0), rr1chq = get_format_number(hdr, record, "RR1CHQ", 0), rr1e = get_format_number(hdr, record, "RR1E", 0), rr1ehq = get_format_number(hdr, record, "RR1EHQ", 0);
     double rr1ce = get_format_number(hdr, record, "RR1CE", 0), rr1cehq = get_format_number(hdr, record, "RR1CEHQ", 0), rr1cas = get_format_number(hdr, record, "RR1CAS", NAN_VALUE), rr1css = get_format_number(hdr, record, "RR1CSS", NAN_VALUE);
     double rr2 = get_format_number(hdr, record, "RR2", 0), rr2c = get_format_number(hdr, record, "RR2C", 0), rr2chq = get_format_number(hdr, record, "RR2CHQ", 0), rr2e = get_format_number(hdr, record, "RR2E", 0), rr2ehq = get_format_number(hdr, record, "RR2EHQ", 0);
@@ -718,9 +725,10 @@ std::vector<double> record_to_features(bcf_hdr_t* hdr, bcf1_t* record, const sta
     double rr2ef = has_rr2 ? get_format_number(hdr, record, "RR2EF", 0, std::max(1.0, rr2e)) : rr1ef, rr2er = has_rr2 ? get_format_number(hdr, record, "RR2ER", 0, std::max(1.0, rr2e)) : rr1er;
     features["RREF"] = rr1ef+rr2ef; features["RRER"] = rr1er+rr2er; features["MAXRRED"] = std::max(features["RREF"], features["RRER"]);
 
-    // Preserve the CE mixture: target RRCE plus donor-relative OARE, not OARC or a new OARCE.
-    double nar1 = rr1+oar1, nar1c = rr1c+oar1c, nar1chq = rr1chq+oar1chq, nar1ce = rr1ce+oar1e, nar1e = rr1e+oar1e;
-    double nar2 = rr2+oar2, nar2c = rr2c+oar2c, nar2chq = rr2chq+oar2chq, nar2ce = rr2ce+oar2e, nar2e = rr2e+oar2e;
+    // Subtract the donor classifications for overlap reads and retain their target REF classifications.
+    double orr_weight = legacy_orr ? 0 : 1;
+    double nar1 = rr1+oar1-orr1*orr_weight, nar1c = rr1c+oar1c-orr1c*orr_weight, nar1chq = rr1chq+oar1chq-orr1chq*orr_weight, nar1ce = rr1ce+oar1e-orr1e*orr_weight, nar1e = rr1e+oar1e-orr1e*orr_weight;
+    double nar2 = rr2+oar2-orr2*orr_weight, nar2c = rr2c+oar2c-orr2c*orr_weight, nar2chq = rr2chq+oar2chq-orr2chq*orr_weight, nar2ce = rr2ce+oar2e-orr2e*orr_weight, nar2e = rr2e+oar2e-orr2e*orr_weight;
     for (int bp = 1; bp <= 2; bp++) {
         std::string n = std::to_string(bp); double nar = bp == 1 ? nar1 : nar2, narc = bp == 1 ? nar1c : nar2c, narchq = bp == 1 ? nar1chq : nar2chq, narce = bp == 1 ? nar1ce : nar2ce, nare = bp == 1 ? nar1e : nar2e;
         features["NAR"+n] = piecewise_normalise(nar, min_depth, max_depth); features["NAR"+n+"C"] = piecewise_normalise(narc, min_depth, max_depth); features["NAR"+n+"CHQ"] = piecewise_normalise(narchq, min_depth, max_depth);
@@ -871,6 +879,7 @@ bcf_srs_t* open_region_reader(const std::string& vcf_fname, const std::string& c
 std::unordered_map<std::string, std::vector<alt_read_metrics_t>> load_alt_read_metrics(const std::string& vcf_fname, const std::string& chrom) {
     bcf_srs_t* reader = open_region_reader(vcf_fname, chrom);
     bcf_hdr_t* hdr = reader->readers[0].header;
+    double orr_weight = has_legacy_orr_counts(hdr) ? 0 : 1;
     std::unordered_map<std::string, std::vector<alt_read_metrics_t>> alt_reads_by_vid;
     while (bcf_sr_next_line(reader)) {
         bcf1_t* record = bcf_sr_get_line(reader, 0);
@@ -879,10 +888,12 @@ std::unordered_map<std::string, std::vector<alt_read_metrics_t>> load_alt_read_m
         double rr1 = get_format_number(hdr, record, "RR1", 0), rr2 = get_format_number(hdr, record, "RR2", rr1), rr1c = get_format_number(hdr, record, "RR1C", 0), rr2c = get_format_number(hdr, record, "RR2C", rr1c), rr1e = get_format_number(hdr, record, "RR1E", 0), rr2e = get_format_number(hdr, record, "RR2E", rr1e);
         double ar1c = get_alt_count_number(hdr, record, "AR1C", 0), ar2c = get_alt_count_number(hdr, record, "AR2C", ar1c), ar1chq = get_alt_count_number(hdr, record, "AR1CHQ", 0), ar2chq = get_alt_count_number(hdr, record, "AR2CHQ", ar1chq), ar1e = get_alt_count_number(hdr, record, "AR1E", 0), ar2e = get_alt_count_number(hdr, record, "AR2E", ar1e);
         double oar1 = get_format_number(hdr, record, "OAR1", 0), oar1c = get_format_number(hdr, record, "OAR1C", 0), oar1e = get_format_number(hdr, record, "OAR1E", 0);
-        bool has_ar2 = has_format(hdr, record, "AR2");
-        double oar2 = has_ar2 ? get_format_number(hdr, record, "OAR2", 0) : oar1, oar2c = has_ar2 ? get_format_number(hdr, record, "OAR2C", 0) : oar1c, oar2e = has_ar2 ? get_format_number(hdr, record, "OAR2E", 0) : oar1e;
+        double orr1 = get_format_number(hdr, record, "ORR1", 0), orr1c = get_format_number(hdr, record, "ORR1C", 0), orr1e = get_format_number(hdr, record, "ORR1E", 0);
+        bool has_oar2 = has_format(hdr, record, "OAR2"), has_orr2 = has_format(hdr, record, "ORR2");
+        double oar2 = has_oar2 ? get_format_number(hdr, record, "OAR2", 0) : oar1, oar2c = has_oar2 ? get_format_number(hdr, record, "OAR2C", 0) : oar1c, oar2e = has_oar2 ? get_format_number(hdr, record, "OAR2E", 0) : oar1e;
+        double orr2 = has_orr2 ? get_format_number(hdr, record, "ORR2", 0) : orr1, orr2c = has_orr2 ? get_format_number(hdr, record, "ORR2C", 0) : orr1c, orr2e = has_orr2 ? get_format_number(hdr, record, "ORR2E", 0) : orr1e;
         std::string id = record->d.id == NULL ? "." : record->d.id;
-        alt_reads_by_vid[normalize_sv_id(id)].push_back({ar1, ar2, ar1c, ar2c, ar1chq, ar2chq, ar1e, ar2e, gt_as_homopolymer(hdr, record), bcf_seqname(hdr, record), record->pos, record_stop(record), rr1, rr2, rr1c, rr2c, rr1e, rr2e, oar1, oar2, oar1c, oar2c, oar1e, oar2e, consensus_alt_ref_score_diff_to_len(hdr, record, "X"), has_extension_evidence(hdr, record), consensus_alt_ref_score_diff_to_len(hdr, record, ""), has_assembly_evidence(hdr, record), get_indel_repeat_unit(hdr, record)});
+        alt_reads_by_vid[normalize_sv_id(id)].push_back({ar1, ar2, ar1c, ar2c, ar1chq, ar2chq, ar1e, ar2e, gt_as_homopolymer(hdr, record), bcf_seqname(hdr, record), record->pos, record_stop(record), rr1+oar1-orr1*orr_weight, rr2+oar2-orr2*orr_weight, rr1c+oar1c-orr1c*orr_weight, rr2c+oar2c-orr2c*orr_weight, rr1e+oar1e-orr1e*orr_weight, rr2e+oar2e-orr2e*orr_weight, consensus_alt_ref_score_diff_to_len(hdr, record, "X"), has_extension_evidence(hdr, record), consensus_alt_ref_score_diff_to_len(hdr, record, ""), has_assembly_evidence(hdr, record), get_indel_repeat_unit(hdr, record)});
     }
     bcf_sr_destroy(reader);
     return alt_reads_by_vid;

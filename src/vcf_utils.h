@@ -438,99 +438,131 @@ void add_fmt_tags(bcf_hdr_t* hdr) {
 	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, erhq_tag, &len));
 
 	bcf_hdr_remove(hdr, BCF_HL_FMT, "OAR1");
-	const char* oar1_tag = "##FORMAT=<ID=OAR1,Number=1,Type=Integer,Description=\"Number of reads supporting breakpoint 1 of the ALT allele of this SV, but assigned to another variant.\">";
+	const char* oar1_tag = "##FORMAT=<ID=OAR1,Number=1,Type=Integer,Description=\"Number of reads with ALT or REF evidence at breakpoint 1 whose owners are all on other haplotypes.\">";
 	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, oar1_tag, &len));
 
+	bcf_hdr_remove(hdr, BCF_HL_FMT, "OAR1OVL");
+	const char* oar1ovl_tag = "##FORMAT=<ID=OAR1OVL,Number=1,Type=Integer,Description=\"Number of OAR1 reads with at least one winning ALT record whose reported coordinates overlap this variant.\">";
+	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, oar1ovl_tag, &len));
+
+	bcf_hdr_remove(hdr, BCF_HL_FMT, "OAR1OVLID");
+	const char* oar1ovlid_tag = "##FORMAT=<ID=OAR1OVLID,Number=1,Type=Integer,Description=\"Number of OAR1OVL reads with an overlapping winner reporting the same resolved edit.\">";
+	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, oar1ovlid_tag, &len));
+
+	bcf_hdr_remove(hdr, BCF_HL_FMT, "OAR1OVLDIFF");
+	const char* oar1ovldiff_tag = "##FORMAT=<ID=OAR1OVLDIFF,Number=1,Type=Integer,Description=\"Number of OAR1OVL reads outside OAR1OVLID.\">";
+	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, oar1ovldiff_tag, &len));
+
+	bcf_hdr_remove(hdr, BCF_HL_FMT, "OAR1NONOVL");
+	const char* oar1nonovl_tag = "##FORMAT=<ID=OAR1NONOVL,Number=1,Type=Integer,Description=\"Number of OAR1 reads whose winning ALT records are all outside this variant's reported coordinates.\">";
+	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, oar1nonovl_tag, &len));
+
 	bcf_hdr_remove(hdr, BCF_HL_FMT, "OAR1ALL");
-	const char* oar1all_tag = "##FORMAT=<ID=OAR1ALL,Number=1,Type=Integer,Description=\"Number of reads supporting breakpoint 1 of the ALT allele of this SV, but assigned to another variant.\">";
+	const char* oar1all_tag = "##FORMAT=<ID=OAR1ALL,Number=1,Type=Integer,Description=\"Alias for OAR1.\">";
 	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, oar1all_tag, &len));
 
 	bcf_hdr_remove(hdr, BCF_HL_FMT, "OAR1HPID");
-	const char* oar1hpid_tag = "##FORMAT=<ID=OAR1HPID,Number=1,Type=Integer,Description=\"HPID receiving the most reads counted in OAR1. Ties are resolved in favor of the smallest HPID.\">";
+	const char* oar1hpid_tag = "##FORMAT=<ID=OAR1HPID,Number=1,Type=Integer,Description=\"HPID receiving the most OAR1 reads outside ORR1. Ties are resolved in favor of the smallest HPID.\">";
 	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, oar1hpid_tag, &len));
 
 	bcf_hdr_remove(hdr, BCF_HL_FMT, "OAR1VID");
-	const char* oar1vid_tag = "##FORMAT=<ID=OAR1VID,Number=.,Type=String,Description=\"Variant IDs receiving the maximum number of reads attributed from OAR1. Multiple IDs indicate a tie.\">";
+	const char* oar1vid_tag = "##FORMAT=<ID=OAR1VID,Number=.,Type=String,Description=\"Variant IDs receiving the most OAR1 reads outside ORR1. Multiple IDs indicate a tie.\">";
 	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, oar1vid_tag, &len));
 
 	bcf_hdr_remove(hdr, BCF_HL_FMT, "OAR1MAX");
-	const char* oar1max_tag = "##FORMAT=<ID=OAR1MAX,Number=1,Type=Integer,Description=\"Maximum number of OAR1 reads attributed to any variant ID reported in OAR1VID.\">";
+	const char* oar1max_tag = "##FORMAT=<ID=OAR1MAX,Number=1,Type=Integer,Description=\"Maximum number of OAR1 reads outside ORR1 attributed to any variant ID reported in OAR1VID.\">";
 	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, oar1max_tag, &len));
 
 	bcf_hdr_remove(hdr, BCF_HL_FMT, "OAR1C");
-	const char* oar1c_tag = "##FORMAT=<ID=OAR1C,Number=1,Type=Integer,Description=\"Number of reads supporting breakpoint 1 of the ALT allele of this SV that are assigned to another variant and are consistent with that variant.\">";
+	const char* oar1c_tag = "##FORMAT=<ID=OAR1C,Number=1,Type=Integer,Description=\"Number of OAR1 reads consistent with an assigned ALT allele.\">";
 	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, oar1c_tag, &len));
 
 	bcf_hdr_remove(hdr, BCF_HL_FMT, "OAR1CHQ");
-	const char* oar1chq_tag = "##FORMAT=<ID=OAR1CHQ,Number=1,Type=Integer,Description=\"Number of high-quality reads supporting breakpoint 1 of the ALT allele of this SV that are assigned to another variant and are consistent with that variant.\">";
+	const char* oar1chq_tag = "##FORMAT=<ID=OAR1CHQ,Number=1,Type=Integer,Description=\"Number of high-quality OAR1 reads consistent with an assigned ALT allele.\">";
 	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, oar1chq_tag, &len));
 
 	bcf_hdr_remove(hdr, BCF_HL_FMT, "OAR1E");
-	const char* oar1e_tag = "##FORMAT=<ID=OAR1E,Number=1,Type=Integer,Description=\"Number of reads supporting breakpoint 1 of the ALT allele of this SV that are assigned to another variant and are exact, consistent reads for that variant.\">";
+	const char* oar1e_tag = "##FORMAT=<ID=OAR1E,Number=1,Type=Integer,Description=\"Number of OAR1 reads consistent with and exact for an assigned ALT allele.\">";
 	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, oar1e_tag, &len));
 
 	bcf_hdr_remove(hdr, BCF_HL_FMT, "OAR2");
-	const char* oar2_tag = "##FORMAT=<ID=OAR2,Number=1,Type=Integer,Description=\"Number of reads supporting breakpoint 2 of the ALT allele of this SV, but assigned to another variant.\">";
+	const char* oar2_tag = "##FORMAT=<ID=OAR2,Number=1,Type=Integer,Description=\"Number of reads with ALT or REF evidence at breakpoint 2 whose owners are all on other haplotypes.\">";
 	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, oar2_tag, &len));
 
+	bcf_hdr_remove(hdr, BCF_HL_FMT, "OAR2OVL");
+	const char* oar2ovl_tag = "##FORMAT=<ID=OAR2OVL,Number=1,Type=Integer,Description=\"Number of OAR2 reads with at least one winning ALT record whose reported coordinates overlap this variant.\">";
+	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, oar2ovl_tag, &len));
+
+	bcf_hdr_remove(hdr, BCF_HL_FMT, "OAR2OVLID");
+	const char* oar2ovlid_tag = "##FORMAT=<ID=OAR2OVLID,Number=1,Type=Integer,Description=\"Number of OAR2OVL reads with an overlapping winner reporting the same resolved edit.\">";
+	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, oar2ovlid_tag, &len));
+
+	bcf_hdr_remove(hdr, BCF_HL_FMT, "OAR2OVLDIFF");
+	const char* oar2ovldiff_tag = "##FORMAT=<ID=OAR2OVLDIFF,Number=1,Type=Integer,Description=\"Number of OAR2OVL reads outside OAR2OVLID.\">";
+	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, oar2ovldiff_tag, &len));
+
+	bcf_hdr_remove(hdr, BCF_HL_FMT, "OAR2NONOVL");
+	const char* oar2nonovl_tag = "##FORMAT=<ID=OAR2NONOVL,Number=1,Type=Integer,Description=\"Number of OAR2 reads whose winning ALT records are all outside this variant's reported coordinates.\">";
+	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, oar2nonovl_tag, &len));
+
 	bcf_hdr_remove(hdr, BCF_HL_FMT, "OAR2ALL");
-	const char* oar2all_tag = "##FORMAT=<ID=OAR2ALL,Number=1,Type=Integer,Description=\"Number of reads supporting breakpoint 2 of the ALT allele of this SV, but assigned to another variant.\">";
+	const char* oar2all_tag = "##FORMAT=<ID=OAR2ALL,Number=1,Type=Integer,Description=\"Alias for OAR2.\">";
 	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, oar2all_tag, &len));
 
 	bcf_hdr_remove(hdr, BCF_HL_FMT, "OAR2HPID");
-	const char* oar2hpid_tag = "##FORMAT=<ID=OAR2HPID,Number=1,Type=Integer,Description=\"HPID receiving the most reads counted in OAR2. Ties are resolved in favor of the smallest HPID.\">";
+	const char* oar2hpid_tag = "##FORMAT=<ID=OAR2HPID,Number=1,Type=Integer,Description=\"HPID receiving the most OAR2 reads outside ORR2. Ties are resolved in favor of the smallest HPID.\">";
 	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, oar2hpid_tag, &len));
 
 	bcf_hdr_remove(hdr, BCF_HL_FMT, "OAR2VID");
-	const char* oar2vid_tag = "##FORMAT=<ID=OAR2VID,Number=.,Type=String,Description=\"Variant IDs receiving the maximum number of reads attributed from OAR2. Multiple IDs indicate a tie.\">";
+	const char* oar2vid_tag = "##FORMAT=<ID=OAR2VID,Number=.,Type=String,Description=\"Variant IDs receiving the most OAR2 reads outside ORR2. Multiple IDs indicate a tie.\">";
 	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, oar2vid_tag, &len));
 
 	bcf_hdr_remove(hdr, BCF_HL_FMT, "OAR2MAX");
-	const char* oar2max_tag = "##FORMAT=<ID=OAR2MAX,Number=1,Type=Integer,Description=\"Maximum number of OAR2 reads attributed to any variant ID reported in OAR2VID.\">";
+	const char* oar2max_tag = "##FORMAT=<ID=OAR2MAX,Number=1,Type=Integer,Description=\"Maximum number of OAR2 reads outside ORR2 attributed to any variant ID reported in OAR2VID.\">";
 	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, oar2max_tag, &len));
 
 	bcf_hdr_remove(hdr, BCF_HL_FMT, "OAR2C");
-	const char* oar2c_tag = "##FORMAT=<ID=OAR2C,Number=1,Type=Integer,Description=\"Number of reads supporting breakpoint 2 of the ALT allele of this SV that are assigned to another variant and are consistent with that variant.\">";
+	const char* oar2c_tag = "##FORMAT=<ID=OAR2C,Number=1,Type=Integer,Description=\"Number of OAR2 reads consistent with an assigned ALT allele.\">";
 	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, oar2c_tag, &len));
 
 	bcf_hdr_remove(hdr, BCF_HL_FMT, "OAR2CHQ");
-	const char* oar2chq_tag = "##FORMAT=<ID=OAR2CHQ,Number=1,Type=Integer,Description=\"Number of high-quality reads supporting breakpoint 2 of the ALT allele of this SV that are assigned to another variant and are consistent with that variant.\">";
+	const char* oar2chq_tag = "##FORMAT=<ID=OAR2CHQ,Number=1,Type=Integer,Description=\"Number of high-quality OAR2 reads consistent with an assigned ALT allele.\">";
 	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, oar2chq_tag, &len));
 
 	bcf_hdr_remove(hdr, BCF_HL_FMT, "OAR2E");
-	const char* oar2e_tag = "##FORMAT=<ID=OAR2E,Number=1,Type=Integer,Description=\"Number of reads supporting breakpoint 2 of the ALT allele of this SV that are assigned to another variant and are exact, consistent reads for that variant.\">";
+	const char* oar2e_tag = "##FORMAT=<ID=OAR2E,Number=1,Type=Integer,Description=\"Number of OAR2 reads consistent with and exact for an assigned ALT allele.\">";
 	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, oar2e_tag, &len));
 
 	bcf_hdr_remove(hdr, BCF_HL_FMT, "ORR1");
-	const char* orr1_tag = "##FORMAT=<ID=ORR1,Number=1,Type=Integer,Description=\"Number of reads supporting breakpoint 1 of the REF allele of this SV that also support another variant.\">";
+	const char* orr1_tag = "##FORMAT=<ID=ORR1,Number=1,Type=Integer,Description=\"Number of reads counted in both RR1 and OAR1.\">";
 	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, orr1_tag, &len));
 
 	bcf_hdr_remove(hdr, BCF_HL_FMT, "ORR1C");
-	const char* orr1c_tag = "##FORMAT=<ID=ORR1C,Number=1,Type=Integer,Description=\"Number of reads supporting breakpoint 1 of the REF allele of this SV that also support another variant and are consistent with that variant.\">";
+	const char* orr1c_tag = "##FORMAT=<ID=ORR1C,Number=1,Type=Integer,Description=\"Number of ORR1 reads consistent with an assigned ALT allele.\">";
 	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, orr1c_tag, &len));
 
 	bcf_hdr_remove(hdr, BCF_HL_FMT, "ORR1CHQ");
-	const char* orr1chq_tag = "##FORMAT=<ID=ORR1CHQ,Number=1,Type=Integer,Description=\"Number of high-quality reads supporting breakpoint 1 of the REF allele of this SV that also support another variant and are consistent with that variant.\">";
+	const char* orr1chq_tag = "##FORMAT=<ID=ORR1CHQ,Number=1,Type=Integer,Description=\"Number of high-quality ORR1 reads consistent with an assigned ALT allele.\">";
 	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, orr1chq_tag, &len));
 
 	bcf_hdr_remove(hdr, BCF_HL_FMT, "ORR1E");
-	const char* orr1e_tag = "##FORMAT=<ID=ORR1E,Number=1,Type=Integer,Description=\"Number of reads supporting breakpoint 1 of the REF allele of this SV that also support another variant and are exact, consistent reads for that variant.\">";
+	const char* orr1e_tag = "##FORMAT=<ID=ORR1E,Number=1,Type=Integer,Description=\"Number of ORR1 reads consistent with and exact for an assigned ALT allele.\">";
 	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, orr1e_tag, &len));
 
 	bcf_hdr_remove(hdr, BCF_HL_FMT, "ORR2");
-	const char* orr2_tag = "##FORMAT=<ID=ORR2,Number=1,Type=Integer,Description=\"Number of reads supporting breakpoint 2 of the REF allele of this SV that also support another variant.\">";
+	const char* orr2_tag = "##FORMAT=<ID=ORR2,Number=1,Type=Integer,Description=\"Number of reads counted in both RR2 and OAR2.\">";
 	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, orr2_tag, &len));
 
 	bcf_hdr_remove(hdr, BCF_HL_FMT, "ORR2C");
-	const char* orr2c_tag = "##FORMAT=<ID=ORR2C,Number=1,Type=Integer,Description=\"Number of reads supporting breakpoint 2 of the REF allele of this SV that also support another variant and are consistent with that variant.\">";
+	const char* orr2c_tag = "##FORMAT=<ID=ORR2C,Number=1,Type=Integer,Description=\"Number of ORR2 reads consistent with an assigned ALT allele.\">";
 	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, orr2c_tag, &len));
 
 	bcf_hdr_remove(hdr, BCF_HL_FMT, "ORR2CHQ");
-	const char* orr2chq_tag = "##FORMAT=<ID=ORR2CHQ,Number=1,Type=Integer,Description=\"Number of high-quality reads supporting breakpoint 2 of the REF allele of this SV that also support another variant and are consistent with that variant.\">";
+	const char* orr2chq_tag = "##FORMAT=<ID=ORR2CHQ,Number=1,Type=Integer,Description=\"Number of high-quality ORR2 reads consistent with an assigned ALT allele.\">";
 	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, orr2chq_tag, &len));
 
 	bcf_hdr_remove(hdr, BCF_HL_FMT, "ORR2E");
-	const char* orr2e_tag = "##FORMAT=<ID=ORR2E,Number=1,Type=Integer,Description=\"Number of reads supporting breakpoint 2 of the REF allele of this SV that also support another variant and are exact, consistent reads for that variant.\">";
+	const char* orr2e_tag = "##FORMAT=<ID=ORR2E,Number=1,Type=Integer,Description=\"Number of ORR2 reads consistent with and exact for an assigned ALT allele.\">";
 	bcf_hdr_add_hrec(hdr, bcf_hdr_parse_line(hdr, orr2e_tag, &len));
 
 	bcf_hdr_remove(hdr, BCF_HL_FMT, "TD");

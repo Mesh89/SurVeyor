@@ -312,9 +312,21 @@ void update_other_read_support_fields(bcf_hdr_t* out_hdr, bcf1_t* record, const 
     bcf_update_format_int32(out_hdr, record, exact_tag.c_str(), &exact, 1);
 }
 
+void update_oar_partition_fields(bcf_hdr_t* out_hdr, bcf1_t* record, int bp_number, bool computed, int reads, int overlapping, int identical) {
+    const std::string tag = "OAR" + std::to_string(bp_number);
+    int nonoverlapping = reads-overlapping;
+    int different = overlapping-identical;
+    bcf_update_format_int32(out_hdr, record, (tag + "OVL").c_str(), computed ? &overlapping : NULL, computed ? 1 : 0);
+    bcf_update_format_int32(out_hdr, record, (tag + "NONOVL").c_str(), computed ? &nonoverlapping : NULL, computed ? 1 : 0);
+    bcf_update_format_int32(out_hdr, record, (tag + "OVLID").c_str(), computed ? &identical : NULL, computed ? 1 : 0);
+    bcf_update_format_int32(out_hdr, record, (tag + "OVLDIFF").c_str(), computed ? &different : NULL, computed ? 1 : 0);
+}
+
 void update_oar_max_fields(bcf_hdr_t* out_hdr, bcf1_t* record, int bp_number, bool computed,
     const std::unordered_map<int, int>& reads_by_hpid,
-    const std::unordered_map<std::string, int>& reads_by_vid) {
+    const std::unordered_map<std::string, int>& reads_by_vid,
+    const std::unordered_map<int, int>& orr_by_hpid,
+    const std::unordered_map<std::string, int>& orr_by_vid) {
     const std::string tag_prefix = "OAR" + std::to_string(bp_number);
 
     if (!computed) {
@@ -329,14 +341,16 @@ void update_oar_max_fields(bcf_hdr_t* out_hdr, bcf1_t* record, int bp_number, bo
 
     for (const auto& entry : reads_by_hpid) {
         int hpid = entry.first;
-        int count = entry.second;
+        auto overlap = orr_by_hpid.find(hpid);
+        int count = entry.second - (overlap == orr_by_hpid.end() ? 0 : overlap->second);
+        if (count == 0) continue;
         if (count > best_hpid_count || (count == best_hpid_count && hpid < best_hpid)) {
             best_hpid = hpid;
             best_hpid_count = count;
         }
     }
 
-    if (reads_by_hpid.empty()) {
+    if (best_hpid_count == 0) {
         bcf_update_format_int32(out_hdr, record, (tag_prefix + "HPID").c_str(), NULL, 0);
     } else {
         bcf_update_format_int32(out_hdr, record, (tag_prefix + "HPID").c_str(), &best_hpid, 1);
@@ -346,7 +360,9 @@ void update_oar_max_fields(bcf_hdr_t* out_hdr, bcf1_t* record, int bp_number, bo
     std::vector<std::string> best_vids;
     for (const auto& entry : reads_by_vid) {
         const std::string& vid = entry.first;
-        int count = entry.second;
+        auto overlap = orr_by_vid.find(vid);
+        int count = entry.second - (overlap == orr_by_vid.end() ? 0 : overlap->second);
+        if (count == 0) continue;
         if (count > best_vid_count) {
             best_vid_count = count;
             best_vids.clear();
@@ -530,14 +546,14 @@ void update_record(bcf_hdr_t* in_hdr, bcf_hdr_t* out_hdr, sv_t* sv, char* chr_se
     bcf_update_format_int32(out_hdr, sv->vcf_entry, "ERHQ", &erhq, 1);
 
     update_other_read_support_fields(out_hdr, sv->vcf_entry, "OAR", 1, true, sv->sample_info.oar_bp1_reads, sv->sample_info.oar_bp1_consistent_reads, sv->sample_info.oar_bp1_consistent_hq_reads, sv->sample_info.oar_bp1_exact_reads);
-    update_oar_max_fields(out_hdr, sv->vcf_entry, 1, true,
-        sv->sample_info.oar_bp1_reads_by_hpid, sv->sample_info.oar_bp1_reads_by_vid);
+    update_oar_partition_fields(out_hdr, sv->vcf_entry, 1, true, sv->sample_info.oar_bp1_reads, sv->sample_info.oar_bp1_overlapping_reads, sv->sample_info.oar_bp1_identical_reads);
+    update_oar_max_fields(out_hdr, sv->vcf_entry, 1, true, sv->sample_info.oar_bp1_reads_by_hpid, sv->sample_info.oar_bp1_reads_by_vid, sv->sample_info.orr_bp1_reads_by_hpid, sv->sample_info.orr_bp1_reads_by_vid);
     update_other_read_support_fields(out_hdr, sv->vcf_entry, "ORR", 1, true, sv->sample_info.orr_bp1_reads, sv->sample_info.orr_bp1_consistent_reads, sv->sample_info.orr_bp1_consistent_hq_reads, sv->sample_info.orr_bp1_exact_reads);
 
     const bool bp2_computed = sv->sample_info.ref_bp2.reads_info.computed;
     update_other_read_support_fields(out_hdr, sv->vcf_entry, "OAR", 2, bp2_computed, sv->sample_info.oar_bp2_reads, sv->sample_info.oar_bp2_consistent_reads, sv->sample_info.oar_bp2_consistent_hq_reads, sv->sample_info.oar_bp2_exact_reads);
-    update_oar_max_fields(out_hdr, sv->vcf_entry, 2, bp2_computed,
-        sv->sample_info.oar_bp2_reads_by_hpid, sv->sample_info.oar_bp2_reads_by_vid);
+    update_oar_partition_fields(out_hdr, sv->vcf_entry, 2, bp2_computed, sv->sample_info.oar_bp2_reads, sv->sample_info.oar_bp2_overlapping_reads, sv->sample_info.oar_bp2_identical_reads);
+    update_oar_max_fields(out_hdr, sv->vcf_entry, 2, bp2_computed, sv->sample_info.oar_bp2_reads_by_hpid, sv->sample_info.oar_bp2_reads_by_vid, sv->sample_info.orr_bp2_reads_by_hpid, sv->sample_info.orr_bp2_reads_by_vid);
     update_other_read_support_fields(out_hdr, sv->vcf_entry, "ORR", 2, bp2_computed, sv->sample_info.orr_bp2_reads, sv->sample_info.orr_bp2_consistent_reads, sv->sample_info.orr_bp2_consistent_hq_reads, sv->sample_info.orr_bp2_exact_reads);
 
     int td = sv->sample_info.too_deep;
@@ -1278,6 +1294,13 @@ const std::unordered_map<std::string, int64_t>& get_mate_nms(int contig_id, bool
     return *mate_nms;
 }
 
+static void finish_chromosome_evidence(int contig_id) {
+    if (evidence_maps_by_contig[contig_id]) evidence_maps_by_contig[contig_id]->finalize_other_read_support(evidence_svs_by_contig[contig_id]);
+    evidence_maps_by_contig[contig_id].reset();
+    long_mate_nms_by_contig[contig_id].reset();
+    outward_mate_nms_by_contig[contig_id].reset();
+}
+
 void release_chromosome_data(int contig_id) {
     mutex_per_chr[contig_id].lock();
 	active_threads_per_chr[contig_id]--;
@@ -1286,9 +1309,7 @@ void release_chromosome_data(int contig_id) {
 	}
 	bool contig_done = --remaining_blocks_per_chr[contig_id] == 0;
 	if (contig_done) {
-		evidence_maps_by_contig[contig_id].reset();
-		long_mate_nms_by_contig[contig_id].reset();
-		outward_mate_nms_by_contig[contig_id].reset();
+		finish_chromosome_evidence(contig_id);
 	}
 	mutex_per_chr[contig_id].unlock();
 #ifdef __GLIBC__
@@ -1712,9 +1733,7 @@ int main(int argc, char* argv[]) {
         }
         std::lock_guard<std::mutex> lock(mutex_per_chr[contig_id]);
         if (--remaining_blocks_per_chr[contig_id] == 0) {
-            evidence_maps_by_contig[contig_id].reset();
-            long_mate_nms_by_contig[contig_id].reset();
-            outward_mate_nms_by_contig[contig_id].reset();
+            finish_chromosome_evidence(contig_id);
         }
     }
     for (int i = 0; i < futures.size(); i++) {

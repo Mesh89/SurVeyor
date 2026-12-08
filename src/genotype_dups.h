@@ -97,8 +97,8 @@ small_dup_read_evidence_t get_cached_small_dup_read_evidence(duplication_t* dup,
         result.alt_scores.push_back(0);
         result.alt_positions.push_back(association.pos);
     }
-    if (result.alt_idxs.empty()) result.ref = evidence_map->is_read_ref(read, dup, 1);
-    if (result.alt_idxs.empty() && !result.ref) result.er = evidence_map->is_read_er(read, dup);
+    result.ref = evidence_map->is_read_ref(read, dup, 1);
+    result.er = evidence_map->is_read_er(read, dup);
     return result;
 }
 
@@ -117,11 +117,10 @@ large_dup_read_evidence_t get_cached_large_dup_read_evidence(duplication_t* dup,
         result.alt_position = bp1_pos >= 0 ? bp1_pos : (bp2_pos >= 0 ? bp2_pos : bp0_pos);
         result.alt_spans_bp1 = bp1_pos >= 0;
         result.alt_spans_bp2 = bp2_pos >= 0;
-    } else {
-        result.ref_bp1 = evidence_map->is_read_ref(read, dup, 1);
-        result.ref_bp2 = evidence_map->is_read_ref(read, dup, 2);
-        if (!result.ref_bp1 && !result.ref_bp2) result.er = evidence_map->is_read_er(read, dup);
     }
+    result.ref_bp1 = evidence_map->is_read_ref(read, dup, 1);
+    result.ref_bp2 = evidence_map->is_read_ref(read, dup, 2);
+    result.er = evidence_map->is_read_er(read, dup);
     return result;
 }
 
@@ -375,7 +374,7 @@ inline void genotype_small_dup(duplication_t* dup, open_samFile_t* bam_file, Int
         ref_better_reads.clear();
         dup->sample_info.alt_ref_equal_reads = 0;
         dup->sample_info.alt_ref_equal_reads_highmq = 0;
-        evidence_map->clear_other_read_support_for_too_deep(dup->sample_info);
+        dup->sample_info.too_deep = true;
     }
 
     std::vector<char*> ref_seqs = {ref_seq};
@@ -543,13 +542,12 @@ inline void genotype_large_dup(duplication_t* dup, open_samFile_t* bam_file, Int
             alt_better_reads_scores.push_back(read_evidence.alt_score);
             alt_better_read_spans_bp1.push_back(read_evidence.alt_spans_bp1);
             alt_better_read_spans_bp2.push_back(read_evidence.alt_spans_bp2);
-        } else {
-            if (read_evidence.ref_bp1) ref_bp1_better_reads.push_back(std::shared_ptr<bam1_t>(bam_dup1(read), bam_destroy1));
-            if (read_evidence.ref_bp2) ref_bp2_better_reads.push_back(std::shared_ptr<bam1_t>(bam_dup1(read), bam_destroy1));
-            if (read_evidence.er) {
-                dup->sample_info.alt_ref_equal_reads++;
-                if (read->core.qual >= config.high_confidence_mapq) dup->sample_info.alt_ref_equal_reads_highmq++;
-            }
+        }
+        if (read_evidence.ref_bp1) ref_bp1_better_reads.push_back(std::shared_ptr<bam1_t>(bam_dup1(read), bam_destroy1));
+        if (read_evidence.ref_bp2) ref_bp2_better_reads.push_back(std::shared_ptr<bam1_t>(bam_dup1(read), bam_destroy1));
+        if (read_evidence.er) {
+            dup->sample_info.alt_ref_equal_reads++;
+            if (read->core.qual >= config.high_confidence_mapq) dup->sample_info.alt_ref_equal_reads_highmq++;
         }
 
         if (ref_bp1_better_reads.size() + ref_bp2_better_reads.size() + dup->sample_info.alt_ref_equal_reads > 4*stats.get_max_depth(dup->chr)) {
@@ -562,7 +560,7 @@ inline void genotype_large_dup(duplication_t* dup, open_samFile_t* bam_file, Int
             ref_bp2_better_reads.clear();
             dup->sample_info.alt_ref_equal_reads = 0;
             dup->sample_info.alt_ref_equal_reads_highmq = 0;
-            evidence_map->clear_other_read_support_for_too_deep(dup->sample_info);
+            dup->sample_info.too_deep = true;
             break;
         }
     }

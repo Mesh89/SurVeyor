@@ -108,11 +108,9 @@ ins_read_evidence_t get_cached_ins_read_evidence(insertion_t* ins, bam1_t* read,
     result.alt_bp2_pos = evidence_map->get_read_alt_pos(read, ins, 2);
     result.alt_bp1 = result.alt_bp1_pos >= 0;
     result.alt_bp2 = result.alt_bp2_pos >= 0;
-    if (!result.alt_bp1 && !result.alt_bp2) {
-        result.ref_bp1 = evidence_map->is_read_ref(read, ins, 1);
-        result.ref_bp2 = evidence_map->is_read_ref(read, ins, 2);
-        if (!result.ref_bp1 && !result.ref_bp2) result.er = evidence_map->is_read_er(read, ins);
-    }
+    result.ref_bp1 = evidence_map->is_read_ref(read, ins, 1);
+    result.ref_bp2 = evidence_map->is_read_ref(read, ins, 2);
+    result.er = evidence_map->is_read_er(read, ins);
     return result;
 }
 
@@ -307,7 +305,7 @@ inline void genotype_ins(insertion_t* ins, open_samFile_t* bam_file, IntervalTre
             ref_bp2_better_reads.clear();
             ins->sample_info.alt_ref_equal_reads = 0;
             ins->sample_info.alt_ref_equal_reads_highmq = 0;
-            evidence_map->clear_other_read_support_for_too_deep(ins->sample_info);
+            ins->sample_info.too_deep = true;
             break;
         }
 

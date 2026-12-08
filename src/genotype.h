@@ -614,6 +614,21 @@ inline int read_assignment_draw(int seed, const std::string& chr, const std::str
     return static_cast<int>(draw % bound) + 1;
 }
 
+inline bool reported_alleles_overlap(const sv_t* a, const sv_t* b) {
+    if (a->chr != b->chr) return false;
+    hts_pos_t shared_beg = std::max(a->start, b->start), shared_end = std::min(a->end, b->end);
+    // A span shares bases across a positive interval. An insertion occupies one interbase point.
+    return shared_beg < shared_end || (shared_beg == shared_end && (a->start == a->end || b->start == b->end));
+}
+
+inline bool same_resolved_reported_edit(sv_t* a, sv_t* b) {
+    // Compare the reported fields of unique_key(false) for indels.
+    if (a->imprecise || b->imprecise || a->chr != b->chr || a->start != b->start || a->end != b->end) return false;
+    if (a->ins_seq != b->ins_seq || a->incomplete_ins_seq()) return false;
+    const std::string type = a->svtype();
+    return type == b->svtype() && (type != "INS" || !a->ins_seq.empty());
+}
+
 struct evidence_map_t {
     struct read_alt_association_t {
         sv_t* sv;
@@ -622,6 +637,8 @@ struct evidence_map_t {
         int alt_idx;
         int score;
         bool cached_owner = true;
+        bool eligible = true; // Eligibility to disqualify REF support before ownership selection.
+        bool in_winning_tier = false;
 
         read_alt_association_t(sv_t* sv, int bp, int pos, int alt_idx, int score) : sv(sv), bp(bp), pos(pos), alt_idx(alt_idx), score(score) {}
     };
@@ -629,8 +646,6 @@ struct evidence_map_t {
     struct read_alt_associations_t {
         std::vector<read_alt_association_t> associations;
         int max_score = std::numeric_limits<int>::min();
-        bool oar_recorded = false;
-        bool orr_recorded = false;
         bool consistent = false;
         bool hq = false;
         bool exact = false;
@@ -685,6 +700,7 @@ struct evidence_map_t {
         std::unordered_map<int, float> hpid_mean_epr_map;
         std::unordered_map<std::string, sv_t*> sv_by_exact_id;
         for (sv_t* sv : svs) {
+            sv->sample_info.reset_other_read_support();
             sv_by_exact_id[sv->id] = sv;
             std::string id = remove_svid_dup_suffix(sv->id);
             sv_hpid_map[id] = sv->hpid;
@@ -779,6 +795,7 @@ struct evidence_map_t {
             read_associations.associations.push_back(read_alt_association_t(last_sv, bp, pos, alt_idx, score));
             if (score > read_associations.max_score) read_associations.max_score = score;
             if (!resolve_assignments) continue;
+            read_associations.associations.back().eligible = passes_min_epr;
             if (!read_to_best_assoc_map.count(read_name)) {
                 read_to_best_assoc_map[read_name] = best_assoc_t(passes_min_epr, score, hpid);
             } else {
@@ -810,8 +827,10 @@ struct evidence_map_t {
                 }
                 std::map<int, std::vector<uint32_t>> winning_vid_idxs_by_hpid;
                 for (read_alt_association_t& association : entry.second.associations) {
+                    association.eligible = association.cached_owner;
                     association.cached_owner = association.cached_owner && association.score == entry.second.max_score;
                     if (!association.cached_owner) continue;
+                    association.in_winning_tier = true;
                     winning_vid_idxs_by_hpid[association.sv->hpid].push_back(sv_id_to_idx.at(remove_svid_dup_suffix(association.sv->id)));
                 }
                 for (auto& owner : winning_vid_idxs_by_hpid) {
@@ -821,6 +840,7 @@ struct evidence_map_t {
                     read_sharing_owners[entry.first].push_back(read_assignment_t(owner.first, vid_set_idx));
                 }
             }
+            count_raw_other_read_support();
             return;
         }
 
@@ -846,13 +866,13 @@ struct evidence_map_t {
         // Only multi-VID HPIDs need a temporary per-read VID collection. For a
         // singleton HPID the VID is derived from the HPID without per-read storage.
         std::unordered_map<std::string, std::vector<uint32_t>> unique_read_vid_idxs;
-        for (const auto& read_associations : read_alt_associations) {
+        for (auto& read_associations : read_alt_associations) {
             const std::string& read_name = read_associations.first;
             const best_assoc_t& best_assoc = read_to_best_assoc_map.at(read_name);
-            for (const read_alt_association_t& association : read_associations.second.associations) {
+            for (read_alt_association_t& association : read_associations.second.associations) {
                 sv_id = remove_svid_dup_suffix(association.sv->id);
-                bool passes_min_epr = sv_epr_map[sv_id] >= MIN_EPR;
-                if (passes_min_epr == best_assoc.passes_min_epr && association.score == best_assoc.score) {
+                association.in_winning_tier = association.eligible == best_assoc.passes_min_epr && association.score == best_assoc.score;
+                if (association.in_winning_tier) {
                     if (best_assoc.unique) {
                         int hpid = sv_hpid_map[sv_id];
                         read_assignments[read_name] = read_assignment_t(hpid, std::numeric_limits<uint32_t>::max());
@@ -944,7 +964,7 @@ struct evidence_map_t {
             }
             read_assignments[read_name] = read_assignment_t(assigned_hpid, assigned_vid_set_idx);
         }
-
+        count_raw_other_read_support();
     }
 
     const std::vector<uint32_t>* get_assigned_vid_idxs(const read_assignment_t& assignment) const {
@@ -1007,9 +1027,17 @@ struct evidence_map_t {
         return get_read_ref_associations(read_name_with_suffix(read));
     }
 
+    bool qualifies_for_rr(const std::vector<read_alt_association_t>& alt_associations, const sv_t* sv) const {
+        for (const read_alt_association_t& association : alt_associations) {
+            const sv_t* alt_sv = association.sv;
+            if (association.eligible && alt_sv->hpid != sv->hpid && reported_alleles_overlap(sv, alt_sv)) return false;
+        }
+        return true;
+    }
+
     bool is_read_ref(const std::string& read_name, sv_t* sv, int bp) const {
         for (const read_ref_association_t& association : get_read_ref_associations(read_name)) {
-            if (association.sv == sv && association.bp == bp) return true;
+            if (association.sv == sv && association.bp == bp) return qualifies_for_rr(get_read_alt_associations(read_name), sv);
         }
         return false;
     }
@@ -1082,86 +1110,26 @@ struct evidence_map_t {
         return sv_id_by_idx[vid_idx];
     }
 
-    // Classifying an owned ALT read contributes sharing evidence outside all owning haplotypes.
-    // Tied owners share one total read count and a cumulative union of their C/HQ/E observations.
-    void record_assigned_alt_read(sv_t* assigned_sv, const std::string& read_name, bool consistent, bool hq, bool exact) {
-        const read_assignment_t* owners;
-        size_t n_owners;
+    std::pair<const read_assignment_t*, size_t> get_read_owners(const std::string& read_name) const {
         auto assignment_it = read_assignments.find(read_name);
-        if (assignment_it != read_assignments.end()) {
-            owners = &assignment_it->second;
-            n_owners = 1;
-        } else {
-            auto sharing_it = read_sharing_owners.find(read_name);
-            if (sharing_it == read_sharing_owners.end()) return;
-            owners = sharing_it->second.data();
-            n_owners = sharing_it->second.size();
-        }
-        auto owns_hpid = [&](int hpid) { return std::any_of(owners, owners+n_owners, [hpid](const read_assignment_t& owner) { return owner.hpid == hpid; }); };
-        if (!owns_hpid(assigned_sv->hpid)) return;
+        if (assignment_it != read_assignments.end()) return {&assignment_it->second, 1};
+        auto sharing_it = read_sharing_owners.find(read_name);
+        if (sharing_it == read_sharing_owners.end()) return {NULL, 0};
+        return {sharing_it->second.data(), sharing_it->second.size()};
+    }
+
+    bool owns_hpid(const std::pair<const read_assignment_t*, size_t>& owners, int hpid) const {
+        for (size_t i = 0; i < owners.second; i++) if (owners.first[i].hpid == hpid) return true;
+        return false;
+    }
+
+    void record_assigned_alt_read(sv_t* assigned_sv, const std::string& read_name, bool consistent, bool hq, bool exact) {
+        if (!consistent || !owns_hpid(get_read_owners(read_name), assigned_sv->hpid)) return;
         std::lock_guard<std::mutex> lock(other_read_support_mtx);
-        auto associations_it = read_alt_associations.find(read_name);
-        if (associations_it == read_alt_associations.end()) return;
-        bool first_observation = !associations_it->second.oar_recorded;
-        bool first_orr_observation = !associations_it->second.orr_recorded;
-        bool newly_consistent = consistent && !associations_it->second.consistent;
-        bool newly_hq = consistent && hq && !associations_it->second.hq;
-        bool newly_exact = consistent && exact && !associations_it->second.exact;
-        associations_it->second.oar_recorded = true;
-        associations_it->second.orr_recorded = true;
-        associations_it->second.consistent |= consistent;
-        associations_it->second.hq |= consistent && hq;
-        associations_it->second.exact |= consistent && exact;
-        std::set<std::pair<sv_t*, int>> registered_targets;
-        for (const read_alt_association_t& association : associations_it->second.associations) {
-            if (owns_hpid(association.sv->hpid) || association.bp < 1 || association.bp > 2) continue;
-            if (!registered_targets.insert({association.sv, association.bp}).second) continue;
-            sv_t::sample_info_t& target_sample_info = association.sv->sample_info;
-            if (target_sample_info.too_deep) continue;
-            if (first_observation) {
-                std::unordered_map<std::string, int>* reads_by_vid;
-                if (association.bp == 1) {
-                    target_sample_info.oar_bp1_reads++;
-                    reads_by_vid = &target_sample_info.oar_bp1_reads_by_vid;
-                } else {
-                    target_sample_info.oar_bp2_reads++;
-                    reads_by_vid = &target_sample_info.oar_bp2_reads_by_vid;
-                }
-                for (size_t i = 0; i < n_owners; i++) {
-                    if (association.bp == 1) target_sample_info.oar_bp1_reads_by_hpid[owners[i].hpid]++;
-                    else target_sample_info.oar_bp2_reads_by_hpid[owners[i].hpid]++;
-                    const std::vector<uint32_t>* supporting_vid_idxs = get_assigned_vid_idxs(owners[i]);
-                    if (supporting_vid_idxs) for (uint32_t vid_idx : *supporting_vid_idxs) (*reads_by_vid)[get_sv_id(vid_idx)]++;
-                }
-            }
-            if (association.bp == 1) {
-                if (newly_consistent) target_sample_info.oar_bp1_consistent_reads++;
-                if (newly_hq) target_sample_info.oar_bp1_consistent_hq_reads++;
-                if (newly_exact) target_sample_info.oar_bp1_exact_reads++;
-            } else {
-                if (newly_consistent) target_sample_info.oar_bp2_consistent_reads++;
-                if (newly_hq) target_sample_info.oar_bp2_consistent_hq_reads++;
-                if (newly_exact) target_sample_info.oar_bp2_exact_reads++;
-            }
-        }
-        std::set<std::pair<sv_t*, int>> registered_ref_targets;
-        for (const read_ref_association_t& association : get_read_ref_associations(read_name)) {
-            if (owns_hpid(association.sv->hpid) || association.bp < 1 || association.bp > 2) continue;
-            if (!registered_ref_targets.insert({association.sv, association.bp}).second) continue;
-            sv_t::sample_info_t& target_sample_info = association.sv->sample_info;
-            if (target_sample_info.too_deep) continue;
-            if (association.bp == 1) {
-                if (first_orr_observation) target_sample_info.orr_bp1_reads++;
-                if (newly_consistent) target_sample_info.orr_bp1_consistent_reads++;
-                if (newly_hq) target_sample_info.orr_bp1_consistent_hq_reads++;
-                if (newly_exact) target_sample_info.orr_bp1_exact_reads++;
-            } else {
-                if (first_orr_observation) target_sample_info.orr_bp2_reads++;
-                if (newly_consistent) target_sample_info.orr_bp2_consistent_reads++;
-                if (newly_hq) target_sample_info.orr_bp2_consistent_hq_reads++;
-                if (newly_exact) target_sample_info.orr_bp2_exact_reads++;
-            }
-        }
+        read_alt_associations_t& read = read_alt_associations.at(read_name);
+        read.consistent = true;
+        read.hq |= hq;
+        read.exact |= exact;
     }
 
     void record_assigned_alt_read(sv_t* assigned_sv, bam1_t* read, bool consistent, bool hq, bool exact) {
@@ -1172,31 +1140,88 @@ struct evidence_map_t {
         record_assigned_alt_read(assigned_sv, read_name_with_suffix(read), consistent, hq, exact);
     }
 
-    // Mark a variant as too deep and clear all OAR/ORR counts and consistency information while
-    // holding the join mutex. Later consistency observations will see too_deep and leave the fields empty.
-    void clear_other_read_support_for_too_deep(sv_t::sample_info_t& sample_info) {
-        std::lock_guard<std::mutex> lock(other_read_support_mtx);
-        sample_info.too_deep = true;
-        sample_info.oar_bp1_reads = 0;
-        sample_info.oar_bp2_reads = 0;
-        sample_info.oar_bp1_consistent_reads = 0;
-        sample_info.oar_bp2_consistent_reads = 0;
-        sample_info.oar_bp1_consistent_hq_reads = 0;
-        sample_info.oar_bp2_consistent_hq_reads = 0;
-        sample_info.oar_bp1_exact_reads = 0;
-        sample_info.oar_bp2_exact_reads = 0;
-        sample_info.orr_bp1_reads = 0;
-        sample_info.orr_bp2_reads = 0;
-        sample_info.orr_bp1_consistent_reads = 0;
-        sample_info.orr_bp2_consistent_reads = 0;
-        sample_info.orr_bp1_consistent_hq_reads = 0;
-        sample_info.orr_bp2_consistent_hq_reads = 0;
-        sample_info.orr_bp1_exact_reads = 0;
-        sample_info.orr_bp2_exact_reads = 0;
-        sample_info.oar_bp1_reads_by_hpid.clear();
-        sample_info.oar_bp2_reads_by_hpid.clear();
-        sample_info.oar_bp1_reads_by_vid.clear();
-        sample_info.oar_bp2_reads_by_vid.clear();
+    using other_read_targets_t = std::map<std::pair<sv_t*, int>, bool>;
+
+    other_read_targets_t get_other_read_targets(const std::string& read_name, const std::vector<read_alt_association_t>& associations, const std::pair<const read_assignment_t*, size_t>& owners) const {
+        other_read_targets_t targets;
+        for (const read_alt_association_t& association : associations) {
+            if (association.bp >= 1 && association.bp <= 2 && !owns_hpid(owners, association.sv->hpid)) targets.emplace(std::make_pair(association.sv, association.bp), false);
+        }
+        for (const read_ref_association_t& association : get_read_ref_associations(read_name)) {
+            if (owns_hpid(owners, association.sv->hpid)) continue;
+            auto target = targets.emplace(std::make_pair(association.sv, association.bp), false).first;
+            target->second = qualifies_for_rr(associations, association.sv);
+        }
+        return targets;
+    }
+
+    void count_raw_other_read_support() const {
+        std::vector<sv_t*> winners;
+        for (const auto& entry : read_alt_associations) {
+            auto owners = get_read_owners(entry.first);
+            if (owners.second == 0) continue;
+            auto targets = get_other_read_targets(entry.first, entry.second.associations, owners);
+            if (targets.empty()) continue;
+            winners.clear();
+            for (const read_alt_association_t& association : entry.second.associations) {
+                if (association.in_winning_tier && owns_hpid(owners, association.sv->hpid)) winners.push_back(association.sv);
+            }
+            for (const auto& target : targets) {
+                sv_t* target_sv = target.first.first;
+                sv_t::sample_info_t& sample = target_sv->sample_info;
+                if (sample.too_deep) continue;
+                bool first_bp = target.first.second == 1;
+                (first_bp ? sample.oar_bp1_reads : sample.oar_bp2_reads)++;
+                bool overlapping = false, identical = false;
+                for (sv_t* winner : winners) {
+                    if (!reported_alleles_overlap(target_sv, winner)) continue;
+                    overlapping = true;
+                    if (!same_resolved_reported_edit(target_sv, winner)) continue;
+                    identical = true;
+                    break;
+                }
+                if (overlapping) (first_bp ? sample.oar_bp1_overlapping_reads : sample.oar_bp2_overlapping_reads)++;
+                if (identical) (first_bp ? sample.oar_bp1_identical_reads : sample.oar_bp2_identical_reads)++;
+                if (target.second) (first_bp ? sample.orr_bp1_reads : sample.orr_bp2_reads)++;
+                auto& oar_by_hpid = first_bp ? sample.oar_bp1_reads_by_hpid : sample.oar_bp2_reads_by_hpid;
+                auto& oar_by_vid = first_bp ? sample.oar_bp1_reads_by_vid : sample.oar_bp2_reads_by_vid;
+                auto& orr_by_hpid = first_bp ? sample.orr_bp1_reads_by_hpid : sample.orr_bp2_reads_by_hpid;
+                auto& orr_by_vid = first_bp ? sample.orr_bp1_reads_by_vid : sample.orr_bp2_reads_by_vid;
+                for (size_t i = 0; i < owners.second; i++) {
+                    const read_assignment_t& owner = owners.first[i];
+                    oar_by_hpid[owner.hpid]++;
+                    if (target.second) orr_by_hpid[owner.hpid]++;
+                    for (uint32_t vid_idx : *get_assigned_vid_idxs(owner)) {
+                        const std::string& vid = get_sv_id(vid_idx);
+                        oar_by_vid[vid]++;
+                        if (target.second) orr_by_vid[vid]++;
+                    }
+                }
+            }
+        }
+    }
+
+    // Finish the quality subsets once all owners have been classified.
+    void finalize_other_read_support(const std::vector<sv_t*>& svs) const {
+        for (sv_t* sv : svs) if (sv->sample_info.too_deep) sv->sample_info.reset_other_read_support();
+        for (const auto& entry : read_alt_associations) {
+            const read_alt_associations_t& read = entry.second;
+            if (!read.consistent) continue;
+            auto owners = get_read_owners(entry.first);
+            for (const auto& target : get_other_read_targets(entry.first, read.associations, owners)) {
+                sv_t::sample_info_t& sample = target.first.first->sample_info;
+                if (sample.too_deep) continue;
+                bool first_bp = target.first.second == 1;
+                (first_bp ? sample.oar_bp1_consistent_reads : sample.oar_bp2_consistent_reads)++;
+                (first_bp ? sample.oar_bp1_consistent_hq_reads : sample.oar_bp2_consistent_hq_reads) += read.hq;
+                (first_bp ? sample.oar_bp1_exact_reads : sample.oar_bp2_exact_reads) += read.exact;
+                if (target.second) {
+                    (first_bp ? sample.orr_bp1_consistent_reads : sample.orr_bp2_consistent_reads)++;
+                    (first_bp ? sample.orr_bp1_consistent_hq_reads : sample.orr_bp2_consistent_hq_reads) += read.hq;
+                    (first_bp ? sample.orr_bp1_exact_reads : sample.orr_bp2_exact_reads) += read.exact;
+                }
+            }
+        }
     }
 
 };
