@@ -32,12 +32,13 @@ struct del_read_alignment_sequences_t {
     del_read_alignment_targets_t targets;
 };
 
-del_read_alignment_sequences_t build_del_read_alignment_sequences(deletion_t* del, char* contig_seq, hts_pos_t contig_len, int del_start, int del_end, stats_t& stats) {
+del_read_alignment_sequences_t build_del_read_alignment_sequences(deletion_t* del, char* contig_seq, hts_pos_t contig_len, int del_start, int del_end, stats_t& stats, std::vector<allele_base_mapping_t>* alt_ref_map = nullptr) {
     del_read_alignment_sequences_t result;
     hts_pos_t extend = stats.read_len-1;
 
-    result.lh_seq.reset(generate_haplotype_left(contig_seq, del_start-1, extend, del->aux_indels, del->aux_snps, nullptr, nullptr, del->id, del->chr));
-    result.rh_seq.reset(generate_haplotype_right(contig_seq, contig_len, del_end, extend, del->aux_indels, del->aux_snps, nullptr, nullptr, del->id, del->chr));
+    std::vector<allele_base_mapping_t> rh_map;
+    result.lh_seq.reset(generate_haplotype_left(contig_seq, del_start-1, extend, del->aux_indels, del->aux_snps, nullptr, alt_ref_map, del->id, del->chr));
+    result.rh_seq.reset(generate_haplotype_right(contig_seq, contig_len, del_end, extend, del->aux_indels, del->aux_snps, nullptr, alt_ref_map ? &rh_map : nullptr, del->id, del->chr));
     hts_pos_t alt_start = std::max(hts_pos_t(0), del_start-extend);
     hts_pos_t alt_end = std::min(del_end+extend, contig_len);
     result.alt_lh_len = strlen(result.lh_seq.get());
@@ -49,6 +50,10 @@ del_read_alignment_sequences_t build_del_read_alignment_sequences(deletion_t* de
     strncpy(result.alt_seq.get()+result.alt_lh_len+del->ins_seq.length(), result.rh_seq.get(), result.alt_rh_len);
     result.alt_seq[result.alt_len] = 0;
     to_uppercase(result.alt_seq.get());
+    if (alt_ref_map) {
+        alt_ref_map->resize(result.alt_lh_len+del->ins_seq.length());
+        alt_ref_map->insert(alt_ref_map->end(), rh_map.begin(), rh_map.end());
+    }
 
     hts_pos_t ref_bp1_start = alt_start;
     hts_pos_t ref_bp1_end = std::min(del_start+extend, contig_len);
