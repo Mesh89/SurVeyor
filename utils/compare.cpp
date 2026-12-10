@@ -3,8 +3,10 @@
 #include <fstream>
 #include <set>
 #include <cmath>
+#include <map>
 #include <mutex>
 #include <sstream>
+#include <tuple>
 
 #include "../libs/cxxopts.h"
 #include "../libs/IntervalTree.h"
@@ -400,6 +402,64 @@ bool unchosen_is_negative(const sv_match_t& match) {
 	if (type == "INS" && (b_sv->ins_seq.empty() || c_sv->ins_seq.empty())) return false;
 	// The ALT comparison requires a reference sequence, which is optional with --ignore-seq.
 	return chr_seqs.seqs.count(b_sv->chr) && !same_alt_haplotype(b_sv, c_sv);
+}
+
+std::tuple<int, int, int> called_evidence(sv_t& sv) {
+	auto& sample = sv.sample_info;
+	return {sample.alt_bp1.reads_info.consistent_reads() + sample.alt_bp2.reads_info.consistent_reads(),
+		sample.alt_bp1.reads_info.reads + sample.alt_bp2.reads_info.reads,
+		sample.ext_alt_consensus1_metrics.alt_score + sample.ext_alt_consensus2_metrics.alt_score};
+}
+
+using literal_allele_key_t = std::tuple<std::string, hts_pos_t, std::string, std::string>;
+
+literal_allele_key_t literal_allele_key(const std::string& chr, bcf1_t* record, int alt = 1) {
+	bcf_unpack(record, BCF_UN_STR);
+	return {chr, record->pos, record->d.allele[0], record->d.allele[alt]};
+}
+
+bool is_small_autosomal_indel(sv_t& sv) {
+	static const std::unordered_set<std::string> autosomes = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22"};
+	bcf1_t* record = sv.vcf_entry;
+	if (record->n_allele != 2 || (sv.svtype() != "DEL" && sv.svtype() != "INS")) return false;
+	if (!autosomes.count(sv.chr.compare(0, 3, "chr") == 0 ? sv.chr.substr(3) : sv.chr)) return false;
+	if (bcf_has_variant_type(record, 1, VCF_INDEL) <= 0) return false;
+	hts_pos_t length = std::abs(hts_pos_t(strlen(record->d.allele[0])) - hts_pos_t(strlen(record->d.allele[1])));
+	return length >= 1 && length <= 50;
+}
+
+struct exact_indel_pair_t {
+	sv_t* unchosen = nullptr;
+	int candidates = 0, benchmark_alts = 0;
+	bool selected_het = false;
+};
+
+std::unordered_set<std::string> exact_indel_negatives(const std::string& benchmark_fname, std::map<literal_allele_key_t, exact_indel_pair_t>& pairs) {
+	for (auto it = pairs.begin(); it != pairs.end();) {
+		if (it->second.selected_het) ++it;
+		else it = pairs.erase(it);
+	}
+	std::unordered_set<std::string> negatives;
+	if (pairs.empty()) return negatives;
+
+	// Count literal ALT entries even when the matcher filtered the record or used a different ALT.
+	htsFile* file = bcf_open(benchmark_fname.c_str(), "r");
+	bcf_hdr_t* hdr = bcf_hdr_read(file);
+	bcf1_t* record = bcf_init();
+	while (bcf_read(file, hdr, record) == 0) {
+		std::string chr = bcf_seqname_safe(hdr, record);
+		for (int alt = 1; alt < record->n_allele; alt++) {
+			auto it = pairs.find(literal_allele_key(chr, record, alt));
+			if (it != pairs.end()) it->second.benchmark_alts++;
+		}
+	}
+	bcf_destroy(record);
+	bcf_hdr_destroy(hdr);
+	bcf_close(file);
+	for (const auto& kv : pairs) {
+		if (kv.second.benchmark_alts == 1) negatives.insert(kv.second.unchosen->id);
+	}
+	return negatives;
 }
 
 // benchmark variants by chromosome, sorted by start, with their phased alleles (sv_t keeps them sorted), for cn_unresolved_label
@@ -1092,21 +1152,8 @@ int main(int argc, char* argv[]) {
 	std::sort(matches.begin(), matches.end(), [&](sv_match_t& a, sv_match_t& b) {
 		if (match_for_called_cmp(a, b)) return true;
 		if (match_for_called_cmp(b, a)) return false;
-		int a_consistent_reads = a.c_sv->sample_info.alt_bp1.reads_info.consistent_reads() + a.c_sv->sample_info.alt_bp2.reads_info.consistent_reads();
-		int b_consistent_reads = b.c_sv->sample_info.alt_bp1.reads_info.consistent_reads() + b.c_sv->sample_info.alt_bp2.reads_info.consistent_reads();
-		if (a_consistent_reads != b_consistent_reads) {
-			return a_consistent_reads > b_consistent_reads;
-		}
-		int a_alt_reads = a.c_sv->sample_info.alt_bp1.reads_info.reads + a.c_sv->sample_info.alt_bp2.reads_info.reads;
-		int b_alt_reads = b.c_sv->sample_info.alt_bp1.reads_info.reads + b.c_sv->sample_info.alt_bp2.reads_info.reads;
-		if (a_alt_reads != b_alt_reads) {
-			return a_alt_reads > b_alt_reads;
-		}
-		int a_ext_alt_consensus = a.c_sv->sample_info.ext_alt_consensus1_metrics.alt_score + a.c_sv->sample_info.ext_alt_consensus2_metrics.alt_score;
-		int b_ext_alt_consensus = b.c_sv->sample_info.ext_alt_consensus1_metrics.alt_score + b.c_sv->sample_info.ext_alt_consensus2_metrics.alt_score;
-		if (a_ext_alt_consensus != b_ext_alt_consensus) {
-			return a_ext_alt_consensus > b_ext_alt_consensus;
-		}
+		auto a_evidence = called_evidence(*a.c_sv), b_evidence = called_evidence(*b.c_sv);
+		if (a_evidence != b_evidence) return a_evidence > b_evidence;
 		return std::tie(a.b_sv->id, a.c_sv->id) < std::tie(b.b_sv->id, b.c_sv->id); // to make sort stable
 	});
 
@@ -1197,34 +1244,55 @@ int main(int argc, char* argv[]) {
 			return gt;
 		};
 
-		// Selected non-missing benchmark matches.
-		for (sv_match_t& match : accepted_matches) {
-			if (match.c_sv != NULL) {
-				called_to_benchmark_gts_fout << match.c_sv->id << " " << called_to_benchmark_gt(match) << " " << match.exact << " " << cn_unresolved_label(match) << std::endl;
-				written_ids.insert(match.c_sv->id);
-			}
-		}
 		std::set<std::string> c_unchoosen_ids;
 		std::unordered_map<std::string, sv_match_t*> unchoosen_match_by_called;
+		std::map<literal_allele_key_t, exact_indel_pair_t> exact_indel_pairs;
 		for (sv_match_t& match : matches) {
 			if (match.valid && match.c_sv != NULL && !used_c_sv_ids.count(match.c_sv->id)) {
 				std::string c_id = match.c_sv->id;
 				if (!c_unchoosen_ids.count(c_id)) {
 					c_unchoosen_ids.insert(c_id);
 					unchoosen_match_by_called[c_id] = &match;
+					if (match.exact && is_small_autosomal_indel(*match.c_sv)) {
+						exact_indel_pairs[literal_allele_key(match.c_sv->chr, match.c_sv->vcf_entry)].unchosen = match.c_sv.get();
+					}
 				}
 			}
 		}
+		if (!exact_indel_pairs.empty()) {
+			for (const auto& sv : called_svs) {
+				if (sv->vcf_entry->n_allele != 2) continue;
+				auto it = exact_indel_pairs.find(literal_allele_key(sv->chr, sv->vcf_entry));
+				if (it != exact_indel_pairs.end()) it->second.candidates++;
+			}
+		}
 
-		// A different small DEL/INS allele is a negative.
-		// Exact copies, equivalent representations and SV-size matches stay unknown.
+		// Selected non-missing benchmark matches.
+		for (sv_match_t& match : accepted_matches) {
+			if (match.c_sv == NULL) continue;
+			std::string gt = called_to_benchmark_gt(match);
+			called_to_benchmark_gts_fout << match.c_sv->id << " " << gt << " " << match.exact << " " << cn_unresolved_label(match) << std::endl;
+			written_ids.insert(match.c_sv->id);
+			if (exact_indel_pairs.empty() || !match.exact || (gt != "0/1" && gt != "1/2") || match.c_sv->vcf_entry->n_allele != 2) continue;
+			auto key = literal_allele_key(match.c_sv->chr, match.c_sv->vcf_entry);
+			auto it = exact_indel_pairs.find(key);
+			if (it == exact_indel_pairs.end() || it->second.candidates != 2) continue;
+			sv_t& truth = *match.b_sv;
+			sv_t& unchosen = *it->second.unchosen;
+			if (truth.vcf_entry->n_sample == 1 && truth.sample_info.is_pass() && is_known_het_alt(&truth) &&
+					bcf_gt_allele(truth.sample_info.gt.back()) < truth.vcf_entry->n_allele &&
+					key == literal_allele_key(truth.chr, truth.vcf_entry) && is_exact_match(&truth, &unchosen) &&
+					called_evidence(*match.c_sv) > called_evidence(unchosen)) {
+				it->second.selected_het = true;
+			}
+		}
+		std::unordered_set<std::string> exact_negatives = exact_indel_negatives(benchmark_fname, exact_indel_pairs);
+
+		// Label different small alleles and lower-ranked exact copies with one reliable truth copy.
 		for (std::string id : c_unchoosen_ids) {
 			sv_match_t* match = unchoosen_match_by_called[id];
-			if (unchosen_is_negative(*match)) {
-				called_to_benchmark_gts_fout << id << " " << "0/0 0 ." << std::endl;
-			} else {
-				called_to_benchmark_gts_fout << id << " " << "./. " << match->exact << " ." << std::endl;
-			}
+			const char* gt = exact_negatives.count(id) || unchosen_is_negative(*match) ? "0/0" : "./.";
+			called_to_benchmark_gts_fout << id << " " << gt << " " << match->exact << " ." << std::endl;
 			written_ids.insert(id);
 		}
 
