@@ -229,7 +229,7 @@ struct sv_t {
     bool imprecise = false;
     hts_pos_t junction_remap_ref_beg = HTS_POS_MIN, junction_remap_ref_end = HTS_POS_MIN;
     bool hp_genotyped = false;
-    double hp_stutter_alpha = NAN; // NaN means no correction.
+    double hp_alt_count_factor = NAN, hp_ref_count_factor = NAN; // NaN means no correction.
     double hp_run_s = NAN;
     double hp_run_s_norm = NAN;
     hts_pos_t hp_ref_beg = HTS_POS_MIN, hp_ref_end = HTS_POS_MIN;

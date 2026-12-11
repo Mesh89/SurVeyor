@@ -198,17 +198,16 @@ std::vector<double> get_format_numbers(bcf_hdr_t* hdr, bcf1_t* record, const cha
     return values;
 }
 
-std::vector<double> get_alt_count_numbers(bcf_hdr_t* hdr, bcf1_t* record, const char* key, std::initializer_list<double> defaults) {
+std::vector<double> get_count_numbers(bcf_hdr_t* hdr, bcf1_t* record, const char* key, double factor, std::initializer_list<double> defaults) {
     std::vector<double> default_values(defaults);
     std::vector<double> values = get_format_numbers(hdr, record, key, std::vector<double>(default_values.size(), NAN_VALUE));
-    double scale = get_format_number(hdr, record, "HPAS", 1.0);
-    for (size_t i = 0; i < values.size(); i++) values[i] = std::isnan(values[i]) ? (i < default_values.size() ? default_values[i] : default_values.back()) : std::nearbyint(values[i]*scale);
+    for (size_t i = 0; i < values.size(); i++) values[i] = std::isnan(values[i]) ? (i < default_values.size() ? default_values[i] : default_values.back()) : std::nearbyint(values[i]*factor);
     if (values.size() < default_values.size()) values.resize(default_values.size(), default_values.back());
     return values;
 }
 
-double get_alt_count_number(bcf_hdr_t* hdr, bcf1_t* record, const char* key, double default_value, double norm_factor = 1.0) {
-    return get_alt_count_numbers(hdr, record, key, {default_value})[0]/norm_factor;
+double get_count_number(bcf_hdr_t* hdr, bcf1_t* record, const char* key, double factor, double default_value, double norm_factor = 1.0) {
+    return get_count_numbers(hdr, record, key, factor, {default_value})[0]/norm_factor;
 }
 
 std::vector<double> get_info_numbers(bcf_hdr_t* hdr, bcf1_t* record, const char* key) {
@@ -618,8 +617,9 @@ std::vector<double> record_to_features(bcf_hdr_t* hdr, bcf1_t* record, const sta
         features[oar_tag+"OVL_FRAC"] = too_deep || raw_oar == 0 ? NAN_VALUE : overlap/raw_oar;
     }
 
-    double ar1 = get_alt_count_number(hdr, record, "AR1", 0), ar1c = get_alt_count_number(hdr, record, "AR1C", 0), ar1chq = get_alt_count_number(hdr, record, "AR1CHQ", 0);
-    double ar1ce = get_alt_count_number(hdr, record, "AR1CE", 0), ar1cehq = get_alt_count_number(hdr, record, "AR1CEHQ", 0), ar1e = get_alt_count_number(hdr, record, "AR1E", 0), ar1ehq = get_alt_count_number(hdr, record, "AR1EHQ", 0);
+    double alt_factor = get_format_number(hdr, record, "HPAF", 1.0), ref_factor = get_format_number(hdr, record, "HPRF", 1.0);
+    double ar1 = get_count_number(hdr, record, "AR1", alt_factor, 0), ar1c = get_count_number(hdr, record, "AR1C", alt_factor, 0), ar1chq = get_count_number(hdr, record, "AR1CHQ", alt_factor, 0);
+    double ar1ce = get_count_number(hdr, record, "AR1CE", alt_factor, 0), ar1cehq = get_count_number(hdr, record, "AR1CEHQ", alt_factor, 0), ar1e = get_count_number(hdr, record, "AR1E", alt_factor, 0), ar1ehq = get_count_number(hdr, record, "AR1EHQ", alt_factor, 0);
     double ar1cas = get_format_number(hdr, record, "AR1CAS", NAN_VALUE), ar1css = get_format_number(hdr, record, "AR1CSS", NAN_VALUE);
     double ar1_adj = exp_alt_reads_freq1 > 0 ? ar1/exp_alt_reads_freq1 : ar1, ar1c_adj = exp_alt_reads_freq1 > 0 ? ar1c/exp_alt_reads_freq1 : ar1c;
     features["AR1"] = piecewise_normalise(ar1, min_depth, max_depth); features["AR1C"] = piecewise_normalise(ar1c, min_depth, max_depth);
@@ -630,9 +630,9 @@ std::vector<double> record_to_features(bcf_hdr_t* hdr, bcf1_t* record, const sta
     features["AR1E_HQ_RATIO"] = ar1ehq/std::max(1.0, ar1e); features["AR1E_RATIO"] = ar1e/std::max(1.0, ar1);
     features["AR1CE"] = piecewise_normalise(ar1ce, min_depth, max_depth); features["AR1CEmQ"] = get_format_number(hdr, record, "AR1CEmQ", NAN_VALUE); features["AR1CEMQ"] = get_format_number(hdr, record, "AR1CEMQ", NAN_VALUE);
     features["AR1CE_HQ_RATIO"] = ar1cehq/std::max(1.0, ar1ce); features["AR1CE_RATIO"] = ar1ce/std::max(1.0, ar1c);
-    std::pair<double, double> spans = normalise_mate_coverage_spans(get_alt_count_numbers(hdr, record, "AR1CMSPAN", {0, 0}), ar1c, read_len);
+    std::pair<double, double> spans = normalise_mate_coverage_spans(get_count_numbers(hdr, record, "AR1CMSPAN", alt_factor, {0, 0}), ar1c, read_len);
     features["AR1CMSPAN_1"] = spans.first; features["AR1CMSPAN_2"] = spans.second;
-    spans = normalise_mate_coverage_spans(get_alt_count_numbers(hdr, record, "AR1CMHQSPAN", {0, 0}), ar1chq, read_len);
+    spans = normalise_mate_coverage_spans(get_count_numbers(hdr, record, "AR1CMHQSPAN", alt_factor, {0, 0}), ar1chq, read_len);
     features["AR1CMHQSPAN_1"] = spans.first; features["AR1CMHQSPAN_2"] = spans.second;
     features["AR1HPMODE"] = get_format_number(hdr, record, "AR1HPMODE", NAN_VALUE); features["AR1CHPMODE"] = get_format_number(hdr, record, "AR1CHPMODE", NAN_VALUE);
     features["AR1HPMODE_AR1CHPMODE_DIFF"] = features["AR1HPMODE"]-features["AR1CHPMODE"];
@@ -640,8 +640,8 @@ std::vector<double> record_to_features(bcf_hdr_t* hdr, bcf1_t* record, const sta
     for (const char* key : {"AR1CHPIQR", "AR1CHPmQ", "AR1CHPMQ", "AR1CHPAQ", "AR1CHPSQ", "AR1HP5PMR", "AR1HP3PMR"}) features[key] = get_format_number(hdr, record, key, NAN_VALUE);
 
     bool has_ar2 = has_format(hdr, record, "AR2");
-    double ar2 = get_alt_count_number(hdr, record, "AR2", 0), ar2c = get_alt_count_number(hdr, record, "AR2C", 0), ar2chq = get_alt_count_number(hdr, record, "AR2CHQ", 0);
-    double ar2ce = get_alt_count_number(hdr, record, "AR2CE", 0), ar2cehq = get_alt_count_number(hdr, record, "AR2CEHQ", 0), ar2e = get_alt_count_number(hdr, record, "AR2E", 0), ar2ehq = get_alt_count_number(hdr, record, "AR2EHQ", 0);
+    double ar2 = get_count_number(hdr, record, "AR2", alt_factor, 0), ar2c = get_count_number(hdr, record, "AR2C", alt_factor, 0), ar2chq = get_count_number(hdr, record, "AR2CHQ", alt_factor, 0);
+    double ar2ce = get_count_number(hdr, record, "AR2CE", alt_factor, 0), ar2cehq = get_count_number(hdr, record, "AR2CEHQ", alt_factor, 0), ar2e = get_count_number(hdr, record, "AR2E", alt_factor, 0), ar2ehq = get_count_number(hdr, record, "AR2EHQ", alt_factor, 0);
     double ar2cas = get_format_number(hdr, record, "AR2CAS", NAN_VALUE), ar2css = get_format_number(hdr, record, "AR2CSS", NAN_VALUE);
     if (!has_ar2) ar2 = ar1, ar2c = ar1c, ar2chq = ar1chq, ar2ce = ar1ce, ar2cehq = ar1cehq, ar2e = ar1e, ar2ehq = ar1ehq, ar2cas = ar1cas, ar2css = ar1css;
     double ar2_adj = has_ar2 && exp_alt_reads_freq2 > 0 ? ar2/exp_alt_reads_freq2 : (has_ar2 ? ar2 : ar1_adj), ar2c_adj = has_ar2 && exp_alt_reads_freq2 > 0 ? ar2c/exp_alt_reads_freq2 : (has_ar2 ? ar2c : ar1c_adj);
@@ -653,19 +653,19 @@ std::vector<double> record_to_features(bcf_hdr_t* hdr, bcf1_t* record, const sta
     features["AR2E_HQ_RATIO"] = ar2ehq/std::max(1.0, ar2e); features["AR2E_RATIO"] = ar2e/std::max(1.0, ar2);
     features["AR2CE"] = piecewise_normalise(ar2ce, min_depth, max_depth); features["AR2CEmQ"] = has_ar2 ? get_format_number(hdr, record, "AR2CEmQ", NAN_VALUE) : features["AR1CEmQ"]; features["AR2CEMQ"] = has_ar2 ? get_format_number(hdr, record, "AR2CEMQ", NAN_VALUE) : features["AR1CEMQ"];
     features["AR2CE_HQ_RATIO"] = ar2cehq/std::max(1.0, ar2ce); features["AR2CE_RATIO"] = ar2ce/std::max(1.0, ar2c);
-    spans = has_ar2 ? normalise_mate_coverage_spans(get_alt_count_numbers(hdr, record, "AR2CMSPAN", {0, 0}), ar2c, read_len) : std::make_pair(features["AR1CMSPAN_1"], features["AR1CMSPAN_2"]);
+    spans = has_ar2 ? normalise_mate_coverage_spans(get_count_numbers(hdr, record, "AR2CMSPAN", alt_factor, {0, 0}), ar2c, read_len) : std::make_pair(features["AR1CMSPAN_1"], features["AR1CMSPAN_2"]);
     features["AR2CMSPAN_1"] = spans.first; features["AR2CMSPAN_2"] = spans.second;
-    spans = has_ar2 ? normalise_mate_coverage_spans(get_alt_count_numbers(hdr, record, "AR2CMHQSPAN", {0, 0}), ar2chq, read_len) : std::make_pair(features["AR1CMHQSPAN_1"], features["AR1CMHQSPAN_2"]);
+    spans = has_ar2 ? normalise_mate_coverage_spans(get_count_numbers(hdr, record, "AR2CMHQSPAN", alt_factor, {0, 0}), ar2chq, read_len) : std::make_pair(features["AR1CMHQSPAN_1"], features["AR1CMHQSPAN_2"]);
     features["AR2CMHQSPAN_1"] = spans.first; features["AR2CMHQSPAN_2"] = spans.second;
 
-    double ar1cf_count = get_alt_count_number(hdr, record, "AR1CF", 0), ar1cr_count = get_alt_count_number(hdr, record, "AR1CR", 0), ar2cf_count = get_alt_count_number(hdr, record, "AR2CF", 0), ar2cr_count = get_alt_count_number(hdr, record, "AR2CR", 0);
+    double ar1cf_count = get_count_number(hdr, record, "AR1CF", alt_factor, 0), ar1cr_count = get_count_number(hdr, record, "AR1CR", alt_factor, 0), ar2cf_count = get_count_number(hdr, record, "AR2CF", alt_factor, 0), ar2cr_count = get_count_number(hdr, record, "AR2CR", alt_factor, 0);
     double ar1cf = ar1cf_count/std::max(1.0, ar1c), ar1cr = ar1cr_count/std::max(1.0, ar1c), ar2cf = has_ar2 ? ar2cf_count/std::max(1.0, ar2c) : ar1cf, ar2cr = has_ar2 ? ar2cr_count/std::max(1.0, ar2c) : ar1cr;
     features["ARCF"] = ar1cf+ar2cf; features["ARCR"] = ar1cr+ar2cr; features["MAXARCD"] = std::max(features["ARCF"], features["ARCR"]);
-    double ar1cef = get_alt_count_number(hdr, record, "AR1CEF", 0, std::max(1.0, ar1ce)), ar1cer = get_alt_count_number(hdr, record, "AR1CER", 0, std::max(1.0, ar1ce));
-    double ar2cef = has_ar2 ? get_alt_count_number(hdr, record, "AR2CEF", 0, std::max(1.0, ar2ce)) : ar1cef, ar2cer = has_ar2 ? get_alt_count_number(hdr, record, "AR2CER", 0, std::max(1.0, ar2ce)) : ar1cer;
+    double ar1cef = get_count_number(hdr, record, "AR1CEF", alt_factor, 0, std::max(1.0, ar1ce)), ar1cer = get_count_number(hdr, record, "AR1CER", alt_factor, 0, std::max(1.0, ar1ce));
+    double ar2cef = has_ar2 ? get_count_number(hdr, record, "AR2CEF", alt_factor, 0, std::max(1.0, ar2ce)) : ar1cef, ar2cer = has_ar2 ? get_count_number(hdr, record, "AR2CER", alt_factor, 0, std::max(1.0, ar2ce)) : ar1cer;
     features["ARCEF"] = ar1cef+ar2cef; features["ARCER"] = ar1cer+ar2cer; features["MAXARCED"] = std::max(features["ARCEF"], features["ARCER"]);
-    double ar1ef = get_alt_count_number(hdr, record, "AR1EF", 0, std::max(1.0, ar1e)), ar1er = get_alt_count_number(hdr, record, "AR1ER", 0, std::max(1.0, ar1e));
-    double ar2ef = has_ar2 ? get_alt_count_number(hdr, record, "AR2EF", 0, std::max(1.0, ar2e)) : ar1ef, ar2er = has_ar2 ? get_alt_count_number(hdr, record, "AR2ER", 0, std::max(1.0, ar2e)) : ar1er;
+    double ar1ef = get_count_number(hdr, record, "AR1EF", alt_factor, 0, std::max(1.0, ar1e)), ar1er = get_count_number(hdr, record, "AR1ER", alt_factor, 0, std::max(1.0, ar1e));
+    double ar2ef = has_ar2 ? get_count_number(hdr, record, "AR2EF", alt_factor, 0, std::max(1.0, ar2e)) : ar1ef, ar2er = has_ar2 ? get_count_number(hdr, record, "AR2ER", alt_factor, 0, std::max(1.0, ar2e)) : ar1er;
     features["AREF"] = ar1ef+ar2ef; features["ARER"] = ar1er+ar2er; features["MAXARED"] = std::max(features["AREF"], features["ARER"]);
 
     selected_alt_read_metrics_t other1 = select_alt_read_metrics_for_oar_vids(hdr, record, "OAR1VID", 0, alt_reads_by_vid), other2 = select_alt_read_metrics_for_oar_vids(hdr, record, "OAR2VID", 1, alt_reads_by_vid);
@@ -698,10 +698,10 @@ std::vector<double> record_to_features(bcf_hdr_t* hdr, bcf1_t* record, const sta
     double orr2 = get_format_number(hdr, record, "ORR2", 0), orr2c = get_format_number(hdr, record, "ORR2C", 0), orr2chq = get_format_number(hdr, record, "ORR2CHQ", 0), orr2e = get_format_number(hdr, record, "ORR2E", 0);
     bool legacy_orr = has_legacy_orr_counts(hdr);
     if (!has_format(hdr, record, "ORR2")) orr2 = orr1, orr2c = orr1c, orr2chq = orr1chq, orr2e = orr1e;
-    double rr1 = get_format_number(hdr, record, "RR1", 0), rr1c = get_format_number(hdr, record, "RR1C", 0), rr1chq = get_format_number(hdr, record, "RR1CHQ", 0), rr1e = get_format_number(hdr, record, "RR1E", 0), rr1ehq = get_format_number(hdr, record, "RR1EHQ", 0);
-    double rr1ce = get_format_number(hdr, record, "RR1CE", 0), rr1cehq = get_format_number(hdr, record, "RR1CEHQ", 0), rr1cas = get_format_number(hdr, record, "RR1CAS", NAN_VALUE), rr1css = get_format_number(hdr, record, "RR1CSS", NAN_VALUE);
-    double rr2 = get_format_number(hdr, record, "RR2", 0), rr2c = get_format_number(hdr, record, "RR2C", 0), rr2chq = get_format_number(hdr, record, "RR2CHQ", 0), rr2e = get_format_number(hdr, record, "RR2E", 0), rr2ehq = get_format_number(hdr, record, "RR2EHQ", 0);
-    double rr2ce = get_format_number(hdr, record, "RR2CE", 0), rr2cehq = get_format_number(hdr, record, "RR2CEHQ", 0), rr2cas = get_format_number(hdr, record, "RR2CAS", NAN_VALUE), rr2css = get_format_number(hdr, record, "RR2CSS", NAN_VALUE);
+    double rr1 = get_count_number(hdr, record, "RR1", ref_factor, 0), rr1c = get_count_number(hdr, record, "RR1C", ref_factor, 0), rr1chq = get_count_number(hdr, record, "RR1CHQ", ref_factor, 0), rr1e = get_count_number(hdr, record, "RR1E", ref_factor, 0), rr1ehq = get_count_number(hdr, record, "RR1EHQ", ref_factor, 0);
+    double rr1ce = get_count_number(hdr, record, "RR1CE", ref_factor, 0), rr1cehq = get_count_number(hdr, record, "RR1CEHQ", ref_factor, 0), rr1cas = get_format_number(hdr, record, "RR1CAS", NAN_VALUE), rr1css = get_format_number(hdr, record, "RR1CSS", NAN_VALUE);
+    double rr2 = get_count_number(hdr, record, "RR2", ref_factor, 0), rr2c = get_count_number(hdr, record, "RR2C", ref_factor, 0), rr2chq = get_count_number(hdr, record, "RR2CHQ", ref_factor, 0), rr2e = get_count_number(hdr, record, "RR2E", ref_factor, 0), rr2ehq = get_count_number(hdr, record, "RR2EHQ", ref_factor, 0);
+    double rr2ce = get_count_number(hdr, record, "RR2CE", ref_factor, 0), rr2cehq = get_count_number(hdr, record, "RR2CEHQ", ref_factor, 0), rr2cas = get_format_number(hdr, record, "RR2CAS", NAN_VALUE), rr2css = get_format_number(hdr, record, "RR2CSS", NAN_VALUE);
     bool has_rr2 = has_format(hdr, record, "RR2");
     if (!has_rr2) rr2 = rr1, rr2c = rr1c, rr2chq = rr1chq, rr2e = rr1e, rr2ehq = rr1ehq, rr2ce = rr1ce, rr2cehq = rr1cehq, rr2cas = rr1cas, rr2css = rr1css;
     for (int bp = 1; bp <= 2; bp++) {
@@ -715,16 +715,16 @@ std::vector<double> record_to_features(bcf_hdr_t* hdr, bcf1_t* record, const sta
         features[prefix+"E_HQ_RATIO"] = rrehq/std::max(1.0, rre); features[prefix+"E_RATIO"] = rre/std::max(1.0, rr); features[prefix+"CE"] = piecewise_normalise(rrce, min_depth, max_depth);
         features[prefix+"CEmQ"] = !first && !has_rr2 ? features["RR1CEmQ"] : get_format_number(hdr, record, (prefix+"CEmQ").c_str(), NAN_VALUE); features[prefix+"CEMQ"] = !first && !has_rr2 ? features["RR1CEMQ"] : get_format_number(hdr, record, (prefix+"CEMQ").c_str(), NAN_VALUE);
         features[prefix+"CE_HQ_RATIO"] = rrcehq/std::max(1.0, rrce); features[prefix+"CE_RATIO"] = rrce/std::max(1.0, rrc);
-        spans = !first && !has_rr2 ? std::make_pair(features["RR1CMSPAN_1"], features["RR1CMSPAN_2"]) : normalise_mate_coverage_spans(get_format_numbers(hdr, record, (prefix+"CMSPAN").c_str(), {0, 0}), rrc, read_len);
+        spans = !first && !has_rr2 ? std::make_pair(features["RR1CMSPAN_1"], features["RR1CMSPAN_2"]) : normalise_mate_coverage_spans(get_count_numbers(hdr, record, (prefix+"CMSPAN").c_str(), ref_factor, {0, 0}), rrc, read_len);
         features[prefix+"CMSPAN_1"] = spans.first; features[prefix+"CMSPAN_2"] = spans.second;
-        spans = !first && !has_rr2 ? std::make_pair(features["RR1CMHQSPAN_1"], features["RR1CMHQSPAN_2"]) : normalise_mate_coverage_spans(get_format_numbers(hdr, record, (prefix+"CMHQSPAN").c_str(), {0, 0}), rrchq, read_len);
+        spans = !first && !has_rr2 ? std::make_pair(features["RR1CMHQSPAN_1"], features["RR1CMHQSPAN_2"]) : normalise_mate_coverage_spans(get_count_numbers(hdr, record, (prefix+"CMHQSPAN").c_str(), ref_factor, {0, 0}), rrchq, read_len);
         features[prefix+"CMHQSPAN_1"] = spans.first; features[prefix+"CMHQSPAN_2"] = spans.second;
     }
     features["RR1HPMODE"] = get_format_number(hdr, record, "RR1HPMODE", NAN_VALUE); features["RR1CHPMODE"] = get_format_number(hdr, record, "RR1CHPMODE", NAN_VALUE);
     features["RR1HPMODE_RR1CHPMODE_DIFF"] = features["RR1HPMODE"]-features["RR1CHPMODE"];
     features["RR1HPMODE_REFLEN_DIFF"] = features["RR1HPMODE"]-features["REF1_HP_LEN"]; features["RR1CHPMODE_REFLEN_DIFF"] = features["RR1CHPMODE"]-features["REF1_HP_LEN"];
     for (const char* key : {"RR1CHPIQR", "RR1CHPmQ", "RR1CHPMQ", "RR1CHPAQ", "RR1CHPSQ", "RR1HP5PMR", "RR1HP3PMR"}) features[key] = get_format_number(hdr, record, key, NAN_VALUE);
-    double rr1cf = get_format_number(hdr, record, "RR1CF", 0), rr1cr = get_format_number(hdr, record, "RR1CR", 0), rr2cf = has_rr2 ? get_format_number(hdr, record, "RR2CF", 0) : rr1cf, rr2cr = has_rr2 ? get_format_number(hdr, record, "RR2CR", 0) : rr1cr;
+    double rr1cf = get_count_number(hdr, record, "RR1CF", ref_factor, 0), rr1cr = get_count_number(hdr, record, "RR1CR", ref_factor, 0), rr2cf = has_rr2 ? get_count_number(hdr, record, "RR2CF", ref_factor, 0) : rr1cf, rr2cr = has_rr2 ? get_count_number(hdr, record, "RR2CR", ref_factor, 0) : rr1cr;
     double rr1cf_ratio = rr1cf/std::max(1.0, rr1cf+rr1cr), rr1cr_ratio = rr1cr/std::max(1.0, rr1cf+rr1cr), rr2cf_ratio = rr2cf/std::max(1.0, rr2cf+rr2cr), rr2cr_ratio = rr2cr/std::max(1.0, rr2cf+rr2cr);
     features["RRCF"] = rr1cf_ratio+rr2cf_ratio; features["RRCR"] = rr1cr_ratio+rr2cr_ratio; features["MAXRRCD"] = std::max(features["RRCF"], features["RRCR"]);
 
@@ -734,11 +734,11 @@ std::vector<double> record_to_features(bcf_hdr_t* hdr, bcf1_t* record, const sta
     auto adj_hp_strand = adjacent_hp_strand_features(adj_hp_side, alt_forward, alt_reverse, rr1cf+rr2cf, rr1cr+rr2cr);
     features["ADJ_HP_EXPOSED_ALT_SHARE"] = adj_hp_strand.first; features["ADJ_HP_CLEAN_ALT_FRAC"] = adj_hp_strand.second;
 
-    double rr1cef = get_format_number(hdr, record, "RR1CEF", 0, std::max(1.0, rr1ce)), rr1cer = get_format_number(hdr, record, "RR1CER", 0, std::max(1.0, rr1ce));
-    double rr2cef = has_rr2 ? get_format_number(hdr, record, "RR2CEF", 0, std::max(1.0, rr2ce)) : rr1cef, rr2cer = has_rr2 ? get_format_number(hdr, record, "RR2CER", 0, std::max(1.0, rr2ce)) : rr1cer;
+    double rr1cef = get_count_number(hdr, record, "RR1CEF", ref_factor, 0, std::max(1.0, rr1ce)), rr1cer = get_count_number(hdr, record, "RR1CER", ref_factor, 0, std::max(1.0, rr1ce));
+    double rr2cef = has_rr2 ? get_count_number(hdr, record, "RR2CEF", ref_factor, 0, std::max(1.0, rr2ce)) : rr1cef, rr2cer = has_rr2 ? get_count_number(hdr, record, "RR2CER", ref_factor, 0, std::max(1.0, rr2ce)) : rr1cer;
     features["RRCEF"] = rr1cef+rr2cef; features["RRCER"] = rr1cer+rr2cer; features["MAXRRCED"] = std::max(features["RRCEF"], features["RRCER"]);
-    double rr1ef = get_format_number(hdr, record, "RR1EF", 0, std::max(1.0, rr1e)), rr1er = get_format_number(hdr, record, "RR1ER", 0, std::max(1.0, rr1e));
-    double rr2ef = has_rr2 ? get_format_number(hdr, record, "RR2EF", 0, std::max(1.0, rr2e)) : rr1ef, rr2er = has_rr2 ? get_format_number(hdr, record, "RR2ER", 0, std::max(1.0, rr2e)) : rr1er;
+    double rr1ef = get_count_number(hdr, record, "RR1EF", ref_factor, 0, std::max(1.0, rr1e)), rr1er = get_count_number(hdr, record, "RR1ER", ref_factor, 0, std::max(1.0, rr1e));
+    double rr2ef = has_rr2 ? get_count_number(hdr, record, "RR2EF", ref_factor, 0, std::max(1.0, rr2e)) : rr1ef, rr2er = has_rr2 ? get_count_number(hdr, record, "RR2ER", ref_factor, 0, std::max(1.0, rr2e)) : rr1er;
     features["RREF"] = rr1ef+rr2ef; features["RRER"] = rr1er+rr2er; features["MAXRRED"] = std::max(features["RREF"], features["RRER"]);
 
     // Subtract the donor classifications for overlap reads and retain their target REF classifications.
@@ -775,7 +775,7 @@ std::vector<double> record_to_features(bcf_hdr_t* hdr, bcf1_t* record, const sta
 #undef ADD_RATIO
 
     std::vector<double> md = get_format_numbers(hdr, record, "MD", {0, 0, 0, 0});
-    double aju = get_alt_count_number(hdr, record, "AJU", NAN_VALUE), rju = get_format_number(hdr, record, "RJU", NAN_VALUE);
+    double aju = get_count_number(hdr, record, "AJU", alt_factor, NAN_VALUE), rju = get_count_number(hdr, record, "RJU", ref_factor, NAN_VALUE);
     features["AJU_OVER_DEPTH"] = std::isnan(aju) ? NAN_VALUE : aju/std::max(1.0, (md[0]+md[3])/2);
     features["AJU_FRAC"] = std::isnan(aju) || std::isnan(rju) ? NAN_VALUE : aju/std::max(1.0, aju+rju);
     features["MDLF"] = piecewise_normalise(md[0], min_depth, max_depth); features["MDSP"] = piecewise_normalise(md[1], min_depth, max_depth); features["MDSF"] = piecewise_normalise(md[2], min_depth, max_depth); features["MDRF"] = piecewise_normalise(md[3], min_depth, max_depth);
@@ -900,9 +900,10 @@ std::unordered_map<std::string, std::vector<alt_read_metrics_t>> load_alt_read_m
     while (bcf_sr_next_line(reader)) {
         bcf1_t* record = bcf_sr_get_line(reader, 0);
         bcf_unpack(record, BCF_UN_ALL);
-        double ar1 = get_alt_count_number(hdr, record, "AR1", 0), ar2 = get_alt_count_number(hdr, record, "AR2", ar1);
-        double rr1 = get_format_number(hdr, record, "RR1", 0), rr2 = get_format_number(hdr, record, "RR2", rr1), rr1c = get_format_number(hdr, record, "RR1C", 0), rr2c = get_format_number(hdr, record, "RR2C", rr1c), rr1e = get_format_number(hdr, record, "RR1E", 0), rr2e = get_format_number(hdr, record, "RR2E", rr1e);
-        double ar1c = get_alt_count_number(hdr, record, "AR1C", 0), ar2c = get_alt_count_number(hdr, record, "AR2C", ar1c), ar1chq = get_alt_count_number(hdr, record, "AR1CHQ", 0), ar2chq = get_alt_count_number(hdr, record, "AR2CHQ", ar1chq), ar1e = get_alt_count_number(hdr, record, "AR1E", 0), ar2e = get_alt_count_number(hdr, record, "AR2E", ar1e);
+        double alt_factor = get_format_number(hdr, record, "HPAF", 1.0), ref_factor = get_format_number(hdr, record, "HPRF", 1.0);
+        double ar1 = get_count_number(hdr, record, "AR1", alt_factor, 0), ar2 = get_count_number(hdr, record, "AR2", alt_factor, ar1);
+        double rr1 = get_count_number(hdr, record, "RR1", ref_factor, 0), rr2 = get_count_number(hdr, record, "RR2", ref_factor, rr1), rr1c = get_count_number(hdr, record, "RR1C", ref_factor, 0), rr2c = get_count_number(hdr, record, "RR2C", ref_factor, rr1c), rr1e = get_count_number(hdr, record, "RR1E", ref_factor, 0), rr2e = get_count_number(hdr, record, "RR2E", ref_factor, rr1e);
+        double ar1c = get_count_number(hdr, record, "AR1C", alt_factor, 0), ar2c = get_count_number(hdr, record, "AR2C", alt_factor, ar1c), ar1chq = get_count_number(hdr, record, "AR1CHQ", alt_factor, 0), ar2chq = get_count_number(hdr, record, "AR2CHQ", alt_factor, ar1chq), ar1e = get_count_number(hdr, record, "AR1E", alt_factor, 0), ar2e = get_count_number(hdr, record, "AR2E", alt_factor, ar1e);
         double oar1 = get_format_number(hdr, record, "OAR1", 0), oar1c = get_format_number(hdr, record, "OAR1C", 0), oar1e = get_format_number(hdr, record, "OAR1E", 0);
         double orr1 = get_format_number(hdr, record, "ORR1", 0), orr1c = get_format_number(hdr, record, "ORR1C", 0), orr1e = get_format_number(hdr, record, "ORR1E", 0);
         bool has_oar2 = has_format(hdr, record, "OAR2"), has_orr2 = has_format(hdr, record, "ORR2");

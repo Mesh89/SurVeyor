@@ -271,11 +271,15 @@ void annotate_hp_stutter(open_samFile_t* bam_file, const std::string& contig_nam
         int R = run->range.end - run->range.beg;
         double n = 0;
         for (const auto& observation : h) n += observation.second;
-        std::vector<int> T = candidate_true_lengths(h, run->allele_lengths);
+        const std::vector<int>& G = run->allele_lengths;
+        std::vector<int> T = candidate_true_lengths(h, G);
+        std::vector<double> factors = hp_stutter_count_factors(profile, run->base, h, G, T);
+        double ref_factor = factors[std::lower_bound(G.begin(), G.end(), R) - G.begin()];
         for (const auto& record : run->records) {
             record.first->hp_run_s = hp_stutter_run_score(profile, run->base, h, T, record.second);
-            record.first->hp_run_s_norm = record.first->hp_run_s / std::max(hp_stutter_expected_run_score(profile, run->base, R, run->allele_lengths, record.second, n), 1e-3);
-            record.first->hp_stutter_alpha = hp_stutter_alpha(profile, run->base, h, run->allele_lengths, record.second);
+            record.first->hp_run_s_norm = record.first->hp_run_s / std::max(hp_stutter_expected_run_score(profile, run->base, R, G, record.second, n), 1e-3);
+            record.first->hp_alt_count_factor = factors[std::lower_bound(G.begin(), G.end(), record.second) - G.begin()];
+            record.first->hp_ref_count_factor = ref_factor;
         }
     }
 }
@@ -468,10 +472,14 @@ void update_record(bcf_hdr_t* in_hdr, bcf_hdr_t* out_hdr, sv_t* sv, char* chr_se
         float hprsn = sv->hp_run_s_norm;
         bcf_update_format_float(out_hdr, sv->vcf_entry, "HPRSN", &hprsn, 1);
     } else bcf_update_format_float(out_hdr, sv->vcf_entry, "HPRSN", NULL, 0);
-    if (!std::isnan(sv->hp_stutter_alpha)) {
-        float hpas = sv->hp_stutter_alpha;
-        bcf_update_format_float(out_hdr, sv->vcf_entry, "HPAS", &hpas, 1);
-    } else bcf_update_format_float(out_hdr, sv->vcf_entry, "HPAS", NULL, 0);
+    if (!std::isnan(sv->hp_alt_count_factor)) {
+        float hpaf = sv->hp_alt_count_factor;
+        bcf_update_format_float(out_hdr, sv->vcf_entry, "HPAF", &hpaf, 1);
+    } else bcf_update_format_float(out_hdr, sv->vcf_entry, "HPAF", NULL, 0);
+    if (!std::isnan(sv->hp_ref_count_factor)) {
+        float hprf = sv->hp_ref_count_factor;
+        bcf_update_format_float(out_hdr, sv->vcf_entry, "HPRF", &hprf, 1);
+    } else bcf_update_format_float(out_hdr, sv->vcf_entry, "HPRF", NULL, 0);
     if (sv->hp_ref_beg != HTS_POS_MIN && sv->hp_ref_end != HTS_POS_MIN) {
         int hp_ref_range[] = {(int) sv->hp_ref_beg + 1, (int) sv->hp_ref_end + 1}; // convert to 1-based coordinates for VCF
         bcf_update_info_int32(out_hdr, sv->vcf_entry, "HP_REF_RANGE", hp_ref_range, 2);

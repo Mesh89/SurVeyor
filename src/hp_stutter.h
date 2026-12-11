@@ -207,15 +207,32 @@ inline std::vector<double> hp_stutter_nnls(const std::vector<std::vector<double>
     return weights;
 }
 
-// Return the genuine-read fraction for allele length x in G, using histogram h and the profile for HP base b.
-// An allele bin contains reads nearest to x over G; return NaN if that bin has no reads.
-inline double hp_stutter_alpha(const hp_stutter_profile_t& profile, char b, const std::map<int,int>& h, const std::vector<int>& G, int x) {
-    double den = 0;
-    for (const auto& observation : h) {
-        if (observation.second > 0 && nearest(observation.first, G) == x) den += observation.second;
+// Return the posterior-assigned read count divided by the nearest-length bin count for each allele in sorted G.
+// Matrix rows represent consecutive observed lengths starting at lo; columns represent all candidates in T.
+inline std::vector<double> hp_stutter_count_factors(const std::vector<std::vector<double>>& M, const std::vector<double>& hv, int lo, const std::vector<int>& G, const std::vector<int>& T) {
+    std::vector<double> weights = hp_stutter_nnls(M, hv);
+    std::vector<int> allele_columns;
+    for (int y : G) allele_columns.push_back(std::lower_bound(T.begin(), T.end(), y) - T.begin());
+    std::vector<double> assigned_reads(G.size(), 0), bin_counts(G.size(), 0);
+    int rows = hv.size(), cols = T.size();
+    for (int i = 0; i < rows; i++) {
+        if (hv[i] <= 0) continue;
+        int bin = std::lower_bound(G.begin(), G.end(), nearest(lo + i, G)) - G.begin();
+        bin_counts[bin] += hv[i];
+        double predicted = 0;
+        for (int j = 0; j < cols; j++) predicted += M[i][j] * weights[j];
+        if (predicted <= 0) continue;
+        for (size_t j = 0; j < G.size(); j++) {
+            int column = allele_columns[j];
+            assigned_reads[j] += hv[i] * M[i][column] * weights[column] / predicted;
+        }
     }
-    if (den == 0) return std::numeric_limits<double>::quiet_NaN();
-    std::vector<int> T = candidate_true_lengths(h, G);
+    for (size_t j = 0; j < G.size(); j++) assigned_reads[j] = bin_counts[j] > 0 ? assigned_reads[j] / bin_counts[j] : std::numeric_limits<double>::quiet_NaN();
+    return assigned_reads;
+}
+
+// Build the window-normalized stutter matrix for a nonempty histogram.
+inline std::vector<double> hp_stutter_count_factors(const hp_stutter_profile_t& profile, char b, const std::map<int,int>& h, const std::vector<int>& G, const std::vector<int>& T) {
     int lo = std::max(0, std::min(T.front(), h.begin()->first) - 3);
     int hi = std::max(T.back(), h.rbegin()->first) + 3;
     int rows = hi - lo + 1, cols = T.size();
@@ -228,17 +245,7 @@ inline double hp_stutter_alpha(const hp_stutter_profile_t& profile, char b, cons
         for (int i = 0; i < rows; i++) total += M[i][j] = profile.K(lo + i, T[j], b);
         for (int i = 0; i < rows; i++) M[i][j] /= total;
     }
-    std::vector<double> weights = hp_stutter_nnls(M, hv);
-    int column = std::lower_bound(T.begin(), T.end(), x) - T.begin();
-    double num = 0;
-    for (int i = 0; i < rows; i++) {
-        if (hv[i] <= 0 || nearest(lo + i, G) != x) continue;
-        double predicted = 0;
-        for (int j = 0; j < cols; j++) predicted += M[i][j] * weights[j];
-        if (predicted == 0) continue;
-        num += hv[i] * M[i][column] * weights[column] / predicted;
-    }
-    return std::min(1.0, num / den);
+    return hp_stutter_count_factors(M, hv, lo, G, T);
 }
 
 // Return the best diploid log-likelihood among genotypes containing x minus the best gt excluding x, over candidate lengths T.
