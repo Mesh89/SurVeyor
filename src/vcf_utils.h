@@ -1170,11 +1170,14 @@ void sv2bcf(bcf_hdr_t* hdr, bcf1_t* bcf_entry, sv_t* sv, char* chr_seq, bool for
 }
 
 std::string get_sv_type(bcf_hdr_t* hdr, bcf1_t* sv) {
+    bcf_unpack(sv, BCF_UN_STR);
+    // A sole '*' ALT marks a deletion recorded upstream.
+    if (sv->n_allele == 2 && strcmp(sv->d.allele[1], "*") == 0) return "";
+
     char* data = NULL;
     int len = 0;
     if (bcf_get_info_string(hdr, sv, "SVTYPE", &data, &len) < 0) {
 		// try to determine svtype from ALT
-		bcf_unpack(sv, BCF_UN_STR);
 		if (sv->d.allele[1][0] == '<') {
 			std::string alt = sv->d.allele[1];
 			return alt.substr(1, alt.length()-2);
