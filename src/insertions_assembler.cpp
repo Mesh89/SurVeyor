@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <sstream>
+#include <tuple>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -45,8 +46,13 @@ chr_seqs_map_t contigs;
 
 std::ofstream assembly_failed_no_seq, assembly_failed_cycle_writer, assembly_failed_too_many_reads_writer;
 
-std::vector<std::shared_ptr<sv_t>> insertions;
-std::unordered_set<sv_t*> clip_supported_insertions;
+struct assembly_result_t {
+    std::shared_ptr<sv_t> insertion;
+    bool clip_supported;
+    std::tuple<int, int, size_t, size_t> processing_order;
+};
+
+std::vector<assembly_result_t> insertions;
 
 const double BASE_ACCEPTANCE_THRESHOLD = 0.95;
 
@@ -63,7 +69,7 @@ bool incomplete_insertion(const std::shared_ptr<sv_t>& insertion) {
     return insertion->incomplete_ins_seq();
 }
 
-void commit_pair_eval(pair_eval_t& eval) {
+void commit_pair_eval(pair_eval_t& eval, int contig_id, int component_id, size_t pair_index) {
     bool clip_mate = eval.group == cluster_pair_group::clip_mate;
     // A clip-mate pair only uses up its clusters if it assembled a complete insertion.
     if (clip_mate) eval.found.erase(std::remove_if(eval.found.begin(), eval.found.end(), incomplete_insertion), eval.found.end());
@@ -74,9 +80,8 @@ void commit_pair_eval(pair_eval_t& eval) {
     if (clip_mate) eval.success = !eval.found.empty();
     {
         std::lock_guard<std::mutex> lock(mtx);
-        insertions.insert(insertions.end(), eval.found.begin(), eval.found.end());
-        if (eval.group != cluster_pair_group::real) {
-            for (const auto& insertion : eval.found) clip_supported_insertions.insert(insertion.get());
+        for (size_t result_index = 0; result_index < eval.found.size(); result_index++) {
+            insertions.push_back({eval.found[result_index], eval.group != cluster_pair_group::real, std::make_tuple(contig_id, component_id, pair_index, result_index)});
         }
     }
     {
@@ -1007,7 +1012,8 @@ void find_insertions(int id, int contig_id, int comp_id, std::vector<cc_v_distan
         StripedSmithWaterman::Aligner aligner_to_base(1, 4, 6, 1, true);
         StripedSmithWaterman::Aligner harsh_aligner(1, 4, 100, 1, true);
 
-        for (cc_v_distance_t& cc_v_distance : cc_v_distances) {
+        for (size_t i = 0; i < cc_v_distances.size(); i++) {
+            cc_v_distance_t& cc_v_distance = cc_v_distances[i];
             std::shared_ptr<insertion_cluster_t> c1 = cc_v_distance.c1;
             std::shared_ptr<insertion_cluster_t> c2 = cc_v_distance.c2;
             if (c1->cluster->used || c2->cluster->used) continue;
@@ -1017,7 +1023,7 @@ void find_insertions(int id, int contig_id, int comp_id, std::vector<cc_v_distan
             spec_thread_pool->push([&](int id) {
                 eval.success = find_insertion_from_cluster_pair(c1, c2, contig_id, hdr, *mateseqs.get(), *matequals.get(), aligner, permissive_aligner, aligner_to_base, harsh_aligner, stats, eval.found, eval.extra, eval.failed_no_seq, eval.failed_cycle, eval.failed_too_many_reads, flank_bam_pool.get_bam_reader(id));
             }).get();
-            commit_pair_eval(eval);
+            commit_pair_eval(eval, contig_id, comp_id, i);
             if (eval.success) {
                 c1->cluster->used = true; c2->cluster->used = true;
             }
@@ -1060,7 +1066,7 @@ void find_insertions(int id, int contig_id, int comp_id, std::vector<cc_v_distan
                 in_flight.pop_front();
                 cc_v_distance_t& cc_v_distance = cc_v_distances[i];
                 if (!cc_v_distance.c1->cluster->used && !cc_v_distance.c2->cluster->used) {
-                    commit_pair_eval(*evals[i]);
+                    commit_pair_eval(*evals[i], contig_id, comp_id, i);
                     if (evals[i]->success) {
                         cc_v_distance.c1->cluster->used = true; cc_v_distance.c2->cluster->used = true;
                     }
@@ -1456,6 +1462,39 @@ void find_contig_insertions(int contig_id, ctpl::thread_pool& thread_pool, std::
 
 }
 
+bool assembly_output_order(const assembly_result_t& a, const assembly_result_t& b) {
+    int chr1 = contig_map.get_id(a.insertion->chr);
+    int chr2 = contig_map.get_id(b.insertion->chr);
+    if (chr1 != chr2) return chr1 < chr2;
+    if (sv_output_order(a.insertion, b.insertion)) return true;
+    if (sv_output_order(b.insertion, a.insertion)) return false;
+    // Equivalent calls can have different remap intervals. Use pair order regardless of worker completion order.
+    return a.processing_order < b.processing_order;
+}
+
+std::vector<std::shared_ptr<sv_t>> select_assembled_insertions(std::vector<assembly_result_t>& results) {
+    std::sort(results.begin(), results.end(), assembly_output_order);
+
+    // Give stable-pair records priority, then keep one copy of each insertion from a clip-only or clip-mate pair.
+    std::unordered_set<std::string> insertion_keys;
+    for (const auto& result : results) {
+        if (!result.clip_supported) insertion_keys.insert(result.insertion->unique_key());
+    }
+
+    std::vector<std::shared_ptr<sv_t>> selected;
+    int a_id = 0, t_id = 0;
+    for (const auto& result : results) {
+        const auto& insertion = result.insertion;
+        if (insertion->ins_seq.length() < config.min_assembled_ins_size) continue;
+        if (result.clip_supported && !insertion_keys.insert(insertion->unique_key()).second) continue;
+
+        if (insertion->source == "REFERENCE_GUIDED_ASSEMBLY") insertion->id = "T_INS_" + std::to_string(t_id++);
+        else insertion->id = "A_INS_" + std::to_string(a_id++);
+        selected.push_back(insertion);
+    }
+    return selected;
+}
+
 int main(int argc, char* argv[]) try {
 
     if (argc != 5) throw std::runtime_error("Usage: insertions_assembler <workdir> <reference> <sample> <bam>");
@@ -1522,28 +1561,7 @@ int main(int argc, char* argv[]) try {
 		throw std::runtime_error("Failed to write the VCF header to " + out_vcf_fname + ".");
 	}
 
-    std::sort(insertions.begin(), insertions.end(), [](const std::shared_ptr<sv_t>& sv1, const std::shared_ptr<sv_t>& sv2) {
-        int chr1 = contig_map.get_id(sv1->chr);
-        int chr2 = contig_map.get_id(sv2->chr);
-        if (chr1 != chr2) return chr1 < chr2;
-        return sv_output_order(sv1, sv2);
-    });
-
-    // Give stable-pair records priority, then keep one copy of each insertion from a clip-only or clip-mate pair.
-    std::unordered_set<std::string> insertion_keys;
-    for (const auto& insertion : insertions) {
-        if (!clip_supported_insertions.count(insertion.get())) insertion_keys.insert(insertion->unique_key());
-    }
-
-	int a_id = 0, t_id = 0;
-	for (const std::shared_ptr<sv_t>& insertion : insertions) {
-        if (insertion->ins_seq.length() < config.min_assembled_ins_size) {
-            continue;
-        }
-        if (clip_supported_insertions.count(insertion.get()) && !insertion_keys.insert(insertion->unique_key()).second) continue;
-
-        if (insertion->source == "REFERENCE_GUIDED_ASSEMBLY") insertion->id = "T_INS_" + std::to_string(t_id++);
-        else insertion->id = "A_INS_" + std::to_string(a_id++);
+	for (const auto& insertion : select_assembled_insertions(insertions)) {
         sv2bcf(out_vcf_header, bcf_entry, insertion.get(), contigs.get_seq(insertion->chr));
 		if (bcf_write(out_vcf_file, out_vcf_header, bcf_entry) != 0) {
 			throw std::runtime_error("Failed to write to " + out_vcf_fname + ".");
