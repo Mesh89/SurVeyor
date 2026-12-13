@@ -3,13 +3,16 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <map>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -505,9 +508,19 @@ inline void collect_hp_5p_blocker_evidence(open_samFile_t* alignment_file, const
     if (status < -1) throw std::runtime_error("Error while reading alignments for " + region + ".");
 }
 
-// Return usable direct-read HP length counts for run [beg, end) of base on contig_name.
+struct hp_run_measurement_t {
+    std::map<int,int> raw_counts, paired_read_counts;
+
+    std::map<int,double> fragment_weighted_counts() const {
+        std::map<int,double> weighted(raw_counts.begin(), raw_counts.end());
+        for (const auto& bin : paired_read_counts) weighted[bin.first] -= 0.5 * bin.second;
+        return weighted;
+    }
+};
+
+// Count usable direct reads and the subset with a verified mate covering the same HP run.
 // f supplies alignments, contig_seq/contig_len the reference, and config/stats the discovery measurement settings.
-inline std::map<int,int> measure_hp_run_length_histogram(open_samFile_t* f, const std::string& contig_name, hts_pos_t beg, hts_pos_t end, char base, char* contig_seq, hts_pos_t contig_len, const config_t& config, const stats_t& stats) {
+inline hp_run_measurement_t measure_hp_run_length_histogram(open_samFile_t* f, const std::string& contig_name, hts_pos_t beg, hts_pos_t end, char base, char* contig_seq, hts_pos_t contig_len, const config_t& config, const stats_t& stats) {
     hp_run_context_t run(beg, end, base);
     std::vector<hp_run_context_t> runs{run};
     // Gather proper-pair blocker evidence before measuring all usable direct alignments.
@@ -517,15 +530,45 @@ inline std::map<int,int> measure_hp_run_length_histogram(open_samFile_t* f, cons
     region_read_itr_t iter = query_read_region(f, region);
     if (!iter.cache && !iter.hts_iter) throw std::runtime_error("Unable to query alignments for " + region + ".");
     std::unique_ptr<bam1_t, decltype(&bam_destroy1)> read(bam_init1(), &bam_destroy1);
-    std::map<int,int> hist;
+    hp_run_measurement_t measurement;
+    struct mate_pair_t {
+        int count[2] = {};
+        int hp_len[2];
+    };
+    using mate_key_t = std::tuple<std::string, std::string, hts_pos_t, hts_pos_t>;
+    std::map<mate_key_t, mate_pair_t> pairs;
     int status;
     while ((status = next_region_read(iter, read.get())) >= 0) {
         if (is_unmapped(read.get()) || !is_primary(read.get()) || read->core.l_qseq <= 0) continue;
         hp_read_info_t info = estimate_hp_read_for_calibration(read.get(), run, contig_seq, contig_len, config);
-        if (is_usable_hp_read(info, config.min_clip_len, config.max_seq_error)) hist[info.hp_len]++;
+        if (!is_usable_hp_read(info, config.min_clip_len, config.max_seq_error)) continue;
+        measurement.raw_counts[info.hp_len]++;
+
+        const bam1_core_t& core = read->core;
+        if (!(core.flag & BAM_FPAIRED) || !is_samechr(read.get()) || core.mpos < 0) continue;
+        bool first = core.flag & BAM_FREAD1, second = core.flag & BAM_FREAD2;
+        if (first == second) continue;
+        const char* qname = bam_get_qname(read.get());
+        if (!*qname || std::strcmp(qname, "*") == 0) continue;
+        const uint8_t* rg = bam_aux_get(read.get(), "RG");
+        if (!rg && errno != ENOENT) continue;
+        if (rg && (*rg != 'Z' || !rg[1])) continue;
+
+        auto& pair = pairs[{qname, rg ? bam_aux2Z(rg) : "", first ? core.pos : core.mpos, first ? core.mpos : core.pos}];
+        int mate = first ? 0 : 1;
+        pair.count[mate]++;
+        pair.hp_len[mate] = info.hp_len;
     }
     if (status < -1) throw std::runtime_error("Error while reading alignments for " + region + ".");
-    return hist;
+
+    // A later duplicate of either end invalidates the entire pair.
+    for (const auto& entry : pairs) {
+        const auto& pair = entry.second;
+        if (pair.count[0] != 1 || pair.count[1] != 1) continue;
+        measurement.paired_read_counts[pair.hp_len[0]]++;
+        measurement.paired_read_counts[pair.hp_len[1]]++;
+    }
+    return measurement;
 }
 
 // Select the longest query HP (first on ties), then use the model's reference-anchored

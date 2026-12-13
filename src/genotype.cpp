@@ -266,7 +266,8 @@ bool genotype_when_reassigning_evidence(const sv_t* sv) {
 // Each run has one worker, which annotates all its alleles using the same histogram.
 void annotate_hp_stutter(open_samFile_t* bam_file, const std::string& contig_name, char* contig_seq, hts_pos_t contig_len, const std::vector<const hp_stutter_run_t*>& runs, const hp_stutter_profile_t& profile, const config_t& config, const stats_t& stats) {
     for (const hp_stutter_run_t* run : runs) {
-        std::map<int,int> h = measure_hp_run_length_histogram(bam_file, contig_name, run->range.beg, run->range.end, run->base, contig_seq, contig_len, config, stats);
+        const auto measurement = measure_hp_run_length_histogram(bam_file, contig_name, run->range.beg, run->range.end, run->base, contig_seq, contig_len, config, stats);
+        const auto& h = measurement.raw_counts;
         if (h.empty()) continue;
         int R = run->range.end - run->range.beg;
         double n = 0;
