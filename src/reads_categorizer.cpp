@@ -19,6 +19,7 @@
 #include "sam_utils.h"
 #include "utils.h"
 #include "coarse_coverage.h"
+#include "pair_completeness.h"
 #include "../libs/cptl_stl.h"
 
 const int MIN_RND_POS = 1000;
@@ -35,6 +36,8 @@ htsThreadPool hts_pool = {NULL, 0};
 std::mutex mtx;
 std::mutex* mtx_contig;
 std::vector<std::vector<std::string> > mate_seqs;
+std::atomic<bool> cancelled{false};
+pair_completeness_t pair_completeness;
 
 std::vector<hts_pos_t> general_isize_dist;
 std::unordered_map<std::string, int> min_depth_by_contig, max_depth_by_contig, median_depth_by_contig;
@@ -97,16 +100,52 @@ void get_base_stats(int id, std::string bam_fname, std::string reference_fname, 
     bam_destroy1(read);
 }
 
-void categorize(int id, int contig_id, std::string contig_name, std::string bam_fname, std::string reference_fname, std::vector<hts_pos_t> rnd_positions) {
-    std::sort(rnd_positions.begin(), rnd_positions.end());
+void check_pairs_only(open_samFile_t& bam_file, const char* region) {
+    std::unique_ptr<hts_itr_t, decltype(&hts_itr_destroy)> iter(sam_itr_querys(bam_file.idx, bam_file.header, region), &hts_itr_destroy);
+    if (!iter) return;
 
-    open_samFile_t bam_file(bam_fname);
+    pair_completeness_t local_pairs;
+    std::unique_ptr<bam1_t, decltype(&bam_destroy1)> read(bam_init1(), &bam_destroy1);
+    int read_status;
+    while ((read_status = sam_itr_next(bam_file.file, iter.get(), read.get())) >= 0) {
+        if (cancelled) return;
+        if (!is_primary(read.get())) continue;
+        check_read_pair(read.get(), bam_file.header, cancelled);
+        local_pairs.add(read.get());
+    }
+    if (read_status < -1) throw std::runtime_error("Failed to read " + std::string(bam_file.file->fn) + " on " + region);
+
+    std::lock_guard<std::mutex> lock(mtx);
+    pair_completeness.merge(local_pairs);
+}
+
+void check_pair_completeness(const std::string& bam_fname) {
+    std::string error = pair_completeness.error_message(bam_fname);
+    if (!error.empty()) throw std::runtime_error(error);
+}
+
+void configure_bam_reader(open_samFile_t& bam_file, const std::string& bam_fname, const std::string& reference_fname) {
     if (hts_set_fai_filename(bam_file.file, fai_path(reference_fname.c_str())) != 0) {
         throw std::runtime_error("Failed to read reference " + reference_fname);
     }
     if (hts_pool.pool && hts_set_opt(bam_file.file, HTS_OPT_THREAD_POOL, &hts_pool) != 0) {
         throw std::runtime_error("Failed to set thread pool for " + bam_fname);
     }
+}
+
+void check_unplaced_reads(int id, std::string bam_fname, std::string reference_fname) {
+    if (cancelled) return;
+    open_samFile_t bam_file(bam_fname);
+    configure_bam_reader(bam_file, bam_fname, reference_fname);
+    check_pairs_only(bam_file, "*");
+}
+
+void categorize(int id, int contig_id, std::string contig_name, std::string bam_fname, std::string reference_fname, std::vector<hts_pos_t> rnd_positions) {
+    if (cancelled) return;
+    std::sort(rnd_positions.begin(), rnd_positions.end());
+
+    open_samFile_t bam_file(bam_fname);
+    configure_bam_reader(bam_file, bam_fname, reference_fname);
 
     std::unique_ptr<hts_itr_t, decltype(&hts_itr_destroy)> iter(sam_itr_querys(bam_file.idx, bam_file.header, contig_name.c_str()), &hts_itr_destroy);
     int bam_contig_id = bam_name2id(bam_file.header, contig_name.c_str());
@@ -149,12 +188,16 @@ void categorize(int id, int contig_id, std::string contig_name, std::string bam_
     std::vector<std::vector<uint32_t> > isize_dist_by_rndpos(rnd_positions.size());
     uint64_t sum_is = 0;
     uint32_t n_is = 0;
+    pair_completeness_t local_pairs;
     
     std::unique_ptr<bam1_t, decltype(&bam_destroy1)> read_ptr(bam_init1(), &bam_destroy1);
     bam1_t* read = read_ptr.get();
     int read_status;
     while ((read_status = sam_itr_next(bam_file.file, iter.get(), read)) >= 0) {
+        if (cancelled) return;
         if (!is_primary(read)) continue;
+        check_read_pair(read, bam_file.header, cancelled);
+        local_pairs.add(read);
 
         if (is_dc_pair(read)) {
             if (is_stable_end(read, config)) {
@@ -314,6 +357,7 @@ void categorize(int id, int contig_id, std::string contig_name, std::string bam_
     depths.insert(depths.end(), local_depths.begin(), local_depths.end());
 
     partial_sums.push_back({sum_is, n_is});
+    pair_completeness.merge(local_pairs);
 	for (int i = 0; i < 256; i++) qual_counts[i] += contig_qual_counts[i];
 
     for (int i = 0; i < rnd_positions.size(); i++) {
@@ -384,7 +428,7 @@ uint32_t find_median(std::vector<uint32_t>& v) {
     return 0;
 }
 
-int main(int argc, char* argv[]) {
+int main(int argc, char* argv[]) try {
 
     std::string bam_fname = argv[1];
     workdir = argv[2];
@@ -438,6 +482,9 @@ int main(int argc, char* argv[]) {
     general_isize_dist.erase(std::remove_if(general_isize_dist.begin(), general_isize_dist.end(), [mean_is, stddev_is](int x) { return std::abs(x-mean_is) > 5*stddev_is; }), general_isize_dist.end());
 
     if (general_isize_dist.empty()) {
+        // Single-end and orphan-only inputs can fail sampling before categorization.
+        check_pairs_only(bam_file, ".");
+        check_pair_completeness(bam_fname);
         throw std::runtime_error("Failed to estimate reliable insert size statistics: no read pairs found \
             crossing sampled positions. Consider using the --sampling-regions option.");
     }
@@ -486,13 +533,15 @@ int main(int argc, char* argv[]) {
         std::future<void> future = categorize_thread_pool.push(categorize, contig_id, contig_name, bam_fname, reference_fname, rnd_pos_map[contig_name]);
         futures.push_back(std::move(future));
     }
+    futures.push_back(categorize_thread_pool.push(check_unplaced_reads, bam_fname, reference_fname));
     categorize_thread_pool.stop(true);
+    if (hts_pool.pool) hts_tpool_destroy(hts_pool.pool);
+    hts_pool.pool = NULL;
     for (int i = 0; i < futures.size(); i++) {
         futures[i].get();
     }
-    if (hts_pool.pool) hts_tpool_destroy(hts_pool.pool);
-    hts_pool.pool = NULL;
 
+    check_pair_completeness(bam_fname);
     if (depths.size() < MIN_RND_POS) {
         throw std::runtime_error(
             "Failed to estimate reliable depth statistics: only "
@@ -581,4 +630,7 @@ int main(int argc, char* argv[]) {
         stats_out << "max_pairs_crossing_isize_leq " << i << " " << max_pairs_crossing_isize_leq << std::endl;
 	}
 	stats_out.close();
+} catch (const std::runtime_error& error) {
+    std::cerr << error.what() << std::endl;
+    return 1;
 }
