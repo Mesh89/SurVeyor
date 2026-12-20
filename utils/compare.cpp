@@ -1183,6 +1183,8 @@ int main(int argc, char* argv[]) {
 	// (if the called SV is matched to another benchmark SV with known genotype, it will be counted based on that match)
 	std::unordered_map<std::string, int> benchmark_match_count;
 	std::unordered_set<std::string> used_c_sv_ids;
+	std::unordered_set<std::string> exact_small_hom_matches;
+	std::unordered_set<std::string> displaced_truth_ids, displaced_called_ids;
 	for (sv_match_t& match : matches) {
 		int b_capacity = benchmark_match_capacity.at(match.b_sv->id);
 		if (exclusive && (benchmark_match_count[match.b_sv->id] >= b_capacity || used_c_sv_ids.count(match.c_sv->id))) continue;
@@ -1199,6 +1201,24 @@ int main(int argc, char* argv[]) {
 			benchmark_match_count[match.b_sv->id]++;
 			used_c_sv_ids.insert(match.c_sv->id);
 			continue;
+		}
+
+		// Exact matches sort first. A different small allele cannot supply
+		// the second training copy of an exactly matched homozygous indel.
+		if (exclusive && called_to_benchmark_gts_fout.is_open() && b_capacity == 2 &&
+			std::abs(match.b_sv->svlen()) < 50 && std::abs(match.c_sv->svlen()) < 50 &&
+			(match.b_sv->svtype() == "INS" || match.b_sv->svtype() == "DEL") &&
+			match.b_sv->svtype() == match.c_sv->svtype()) {
+			if (match.exact) {
+				exact_small_hom_matches.insert(match.b_sv->id);
+			} else if (exact_small_hom_matches.count(match.b_sv->id)) {
+				// Only the first eligible alternative would have won this slot.
+				// Leave it available to match another truth before masking it.
+				if (!displaced_called_ids.count(match.c_sv->id) && displaced_truth_ids.insert(match.b_sv->id).second) {
+					displaced_called_ids.insert(match.c_sv->id);
+				}
+				continue;
+			}
 		}
 
 		b_tps.insert(match.b_sv->id);
@@ -1291,7 +1311,8 @@ int main(int argc, char* argv[]) {
 		// Label different small alleles and lower-ranked exact copies with one reliable truth copy.
 		for (std::string id : c_unchoosen_ids) {
 			sv_match_t* match = unchoosen_match_by_called[id];
-			const char* gt = exact_negatives.count(id) || unchosen_is_negative(*match) ? "0/0" : "./.";
+			bool negative = !displaced_called_ids.count(id) && (exact_negatives.count(id) || unchosen_is_negative(*match));
+			const char* gt = negative ? "0/0" : "./.";
 			called_to_benchmark_gts_fout << id << " " << gt << " " << match->exact << " ." << std::endl;
 			written_ids.insert(id);
 		}
