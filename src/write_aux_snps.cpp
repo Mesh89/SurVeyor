@@ -136,32 +136,6 @@ int duplicate_priority(bcf_hdr_t* hdr, bcf1_t* record,
     return 2;
 }
 
-void remove_lower_priority_duplicates(bcf_hdr_t* hdr, std::vector<bcf1_t*>& vcf_records,
-                                        const std::unordered_set<bcf1_t*>& aux_records) {
-    std::unordered_map<std::string, int> max_priority_by_key;
-    for (bcf1_t* record : vcf_records) {
-        if (count_alt_alleles(hdr, record) == 0) {
-            continue;
-        }
-        std::string key = bcf_record_unique_key(hdr, record);
-        int priority = duplicate_priority(hdr, record, aux_records);
-        max_priority_by_key[key] = std::max(max_priority_by_key[key], priority);
-    }
-
-    for (bcf1_t*& record : vcf_records) {
-        if (count_alt_alleles(hdr, record) == 0) {
-            continue;
-        }
-        std::string key = bcf_record_unique_key(hdr, record);
-        if (duplicate_priority(hdr, record, aux_records) < max_priority_by_key[key]) {
-            bcf_destroy(record);
-            record = nullptr;
-        }
-    }
-
-    vcf_records.erase(std::remove(vcf_records.begin(), vcf_records.end(), nullptr), vcf_records.end());
-}
-
 std::string get_record_id(bcf1_t* record) {
     bcf_unpack(record, BCF_UN_STR);
     return record->d.id == NULL ? "." : std::string(record->d.id);
@@ -364,6 +338,72 @@ void merge_variant_records(bcf_hdr_t* hdr, bcf1_t* first, bcf1_t* second) {
 
     // bool two_hets = first_alt_alleles == 1 && second_alt_alleles == 1;
     // if (two_hets && ref_support_exceeds_other_alt_support(hdr, second)) return;
+}
+
+// A READ call can describe a second haplotype of the retained indel.
+// Source priority chooses the output record, not the allele copy count.
+bool can_merge_read_copy(bcf_hdr_t* hdr, bcf1_t* primary, bcf1_t* read) {
+    if (!primary || !same_record_identity(hdr, primary, read)) return false;
+    std::string type = get_sv_type(hdr, primary);
+    if ((type != "INS" && type != "DEL") || !is_literal_allele_record(primary) ||
+        !is_small_variant_by_svsize(hdr, primary) ||
+        is_haploid_region(bcf_seqname_safe(hdr, primary), primary->pos, get_sv_end(hdr, primary))) {
+        return false;
+    }
+
+    auto haplotype = [hdr](bcf1_t* record) -> int {
+        if (record->n_allele != 2 || get_format_int32_or_default(hdr, record, "EREFA", -1) != 0) return 0;
+        auto gt = get_bcf_gt(hdr, record);
+        if (gt.size() != 2) return 0;
+        int a = bcf_gt_allele(gt[0]), b = bcf_gt_allele(gt[1]);
+        if (!((a == 0 && b == 1) || (a == 1 && b == 0))) return 0;
+        auto* hpid = bcf_get_info(hdr, record, "HPID");
+        return hpid && hpid->len == 1 && hpid->v1.i > 0 ? hpid->v1.i : 0;
+    };
+    int first = haplotype(primary), second = haplotype(read);
+    return first && second && first != second;
+}
+
+void remove_lower_priority_duplicates(bcf_hdr_t* hdr, std::vector<bcf1_t*>& vcf_records,
+                                        const std::unordered_set<bcf1_t*>& aux_records) {
+    struct group_t {
+        int priority = -1;
+        bcf1_t* sole_winner = nullptr;
+    };
+    std::unordered_map<std::string, group_t> groups;
+    for (bcf1_t* record : vcf_records) {
+        if (count_alt_alleles(hdr, record) == 0) {
+            continue;
+        }
+        std::string key = bcf_record_unique_key(hdr, record);
+        int priority = duplicate_priority(hdr, record, aux_records);
+        auto& group = groups[key];
+        if (priority > group.priority) {
+            group.priority = priority;
+            group.sole_winner = record;
+        } else if (priority == group.priority) {
+            // Multiple retained calls already go through make_multiallelic.
+            group.sole_winner = nullptr;
+        }
+    }
+
+    for (bcf1_t*& record : vcf_records) {
+        if (count_alt_alleles(hdr, record) == 0) {
+            continue;
+        }
+        std::string key = bcf_record_unique_key(hdr, record);
+        const auto& group = groups.at(key);
+        int priority = duplicate_priority(hdr, record, aux_records);
+        if (priority < group.priority) {
+            if (priority == 0 && group.priority == 2 && can_merge_read_copy(hdr, group.sole_winner, record)) {
+                merge_variant_records(hdr, group.sole_winner, record);
+            }
+            bcf_destroy(record);
+            record = nullptr;
+        }
+    }
+
+    vcf_records.erase(std::remove(vcf_records.begin(), vcf_records.end(), nullptr), vcf_records.end());
 }
 
 void make_multiallelic(bcf_hdr_t* hdr, std::vector<bcf1_t*>& small_variants) {
