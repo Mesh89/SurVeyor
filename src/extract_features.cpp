@@ -59,6 +59,7 @@ const std::vector<std::string>& default_feature_names() {
         "RR2EMQ", "RR2E_HQ_RATIO", "RR2E_RATIO", "RR2CE", "RR2CEmQ", "RR2CEMQ", "RR2CE_HQ_RATIO", "RR2CE_RATIO", "MAXRRCD", "MAXRRCED", "MAXRRED", "OAR1", "OAR2",
         "OAR1MAX_OVER_OAR1", "OAR2MAX_OVER_OAR2", "OAR1MAX_OVER_OTHER1_AR", "OAR2MAX_OVER_OTHER2_AR", "OTHER1_AR", "OTHER2_AR", "OTHER1_ARC", "OTHER2_ARC", "OTHER1_ARCHQ", "OTHER2_ARCHQ", "OTHER1_ARE", "OTHER2_ARE",
         "OTHER_HP_GENOTYPED", "OTHER1_MIN_ARCHQ", "OTHER2_MIN_ARCHQ", "OTHER1_MIN_AR_OVER_NAR", "OTHER2_MIN_AR_OVER_NAR",
+        "OTHER1_AR1_OVER_RR1", "OTHER1_AR1CMHQSPAN_1", "OTHER1_AR1CMHQSPAN_2", "OTHER2_AR1_OVER_RR1", "OTHER2_AR1CMHQSPAN_1", "OTHER2_AR1CMHQSPAN_2",
         "OTHER1_MIN_ARC_OVER_NARC", "OTHER2_MIN_ARC_OVER_NARC", "OTHER1_MIN_ARE_OVER_NARE", "OTHER2_MIN_ARE_OVER_NARE", "OTHER1_AAS_ARS_DIFF_TO_LEN", "OTHER2_AAS_ARS_DIFF_TO_LEN",
         "OTHER1_XAAS_XARS_DIFF_TO_LEN", "OTHER2_XAAS_XARS_DIFF_TO_LEN", "OAR1C", "OAR2C", "OAR1CHQ", "OAR2CHQ", "OAR1C_HQ_RATIO", "OAR2C_HQ_RATIO", "OAR1E", "OAR2E", "NAR1",
         "NAR2", "NAR1C", "NAR2C", "NAR1CHQ", "NAR2CHQ", "NAR1C_HQ_RATIO", "NAR2C_HQ_RATIO", "NAR1CE", "NAR2CE", "NAR1E", "NAR2E", "ER1_DEVIATION", "ER2_DEVIATION", "ER_HQ_RATIO",
@@ -98,6 +99,8 @@ struct alt_read_metrics_t {
     double aas_ars_diff_to_len;
     bool has_assembly_evidence;
     std::string repeat_unit;
+    double ar1_over_rr1;
+    std::pair<double, double> ar1cmhqspan;
 
     double ar(int bp_idx) const { return bp_idx == 0 ? ar1 : ar2; }
     double arc(int bp_idx) const { return bp_idx == 0 ? ar1c : ar2c; }
@@ -110,6 +113,8 @@ struct selected_alt_read_metrics_t {
     const std::string* repeat_unit;
     bool found;
     int64_t start;
+    double ar1_over_rr1;
+    std::pair<double, double> ar1cmhqspan;
 };
 
 struct model_data_t {
@@ -383,6 +388,10 @@ double piecewise_normalise(double value, double minv, double maxv, double quanti
     return std::nearbyint(ret_val/quantisation)*quantisation;
 }
 
+double alt_read_fraction(double ar, double rr) {
+    return ar/std::max(1.0, ar+rr);
+}
+
 std::pair<double, double> normalise_mate_coverage_spans(const std::vector<double>& spans, double reads, double read_len, double quantisation = 0.025) {
     double left = spans[0]/std::max(1.0, reads*read_len), right = spans[1]/std::max(1.0, reads*read_len);
     return {std::nearbyint(left/quantisation)*quantisation, std::nearbyint(right/quantisation)*quantisation};
@@ -504,7 +513,7 @@ selected_alt_read_metrics_t select_alt_read_metrics_for_oar_vids(bcf_hdr_t* hdr,
         auto it = alt_reads_by_vid.find(vid);
         if (it != alt_reads_by_vid.end()) for (const alt_read_metrics_t& values : it->second) candidates.push_back({&values, vid});
     }
-    if (candidates.empty()) return {0, 0, 0, 0, 0, 0, 0, 0, 0, NAN_VALUE, NAN_VALUE, nullptr, false, 0};
+    if (candidates.empty()) return {0, 0, 0, 0, 0, 0, 0, 0, 0, NAN_VALUE, NAN_VALUE, nullptr, false, 0, NAN_VALUE, {NAN_VALUE, NAN_VALUE}};
     auto better = [bp_idx](const candidate_t& a, const candidate_t& b) {
         if (a.first->ar(bp_idx) != b.first->ar(bp_idx)) return a.first->ar(bp_idx) > b.first->ar(bp_idx);
         if (a.first->arc(bp_idx) != b.first->arc(bp_idx)) return a.first->arc(bp_idx) > b.first->arc(bp_idx);
@@ -515,7 +524,7 @@ selected_alt_read_metrics_t select_alt_read_metrics_for_oar_vids(bcf_hdr_t* hdr,
     double min_ar_over_nar = std::min(selected->ar1/std::max(1.0, selected->ar1+selected->nar1), selected->ar2/std::max(1.0, selected->ar2+selected->nar2));
     double min_arc_over_narc = std::min(selected->ar1c/std::max(1.0, selected->ar1c+selected->nar1c), selected->ar2c/std::max(1.0, selected->ar2c+selected->nar2c));
     double min_are_over_nare = std::min(selected->ar1e/std::max(1.0, selected->ar1e+selected->nar1e), selected->ar2e/std::max(1.0, selected->ar2e+selected->nar2e));
-    return {selected->ar(bp_idx), selected->arc(bp_idx), selected->archq(bp_idx), selected->are(bp_idx), (double)selected->hp_genotyped, std::min(selected->ar1chq, selected->ar2chq), min_ar_over_nar, min_arc_over_narc, min_are_over_nare, selected->has_extension_evidence ? selected->xaas_xars_diff_to_len : NAN_VALUE, selected->has_assembly_evidence ? selected->aas_ars_diff_to_len : NAN_VALUE, &selected->repeat_unit, true, selected->start};
+    return {selected->ar(bp_idx), selected->arc(bp_idx), selected->archq(bp_idx), selected->are(bp_idx), (double)selected->hp_genotyped, std::min(selected->ar1chq, selected->ar2chq), min_ar_over_nar, min_arc_over_narc, min_are_over_nare, selected->has_extension_evidence ? selected->xaas_xars_diff_to_len : NAN_VALUE, selected->has_assembly_evidence ? selected->aas_ars_diff_to_len : NAN_VALUE, &selected->repeat_unit, true, selected->start, selected->ar1_over_rr1, selected->ar1cmhqspan};
 }
 
 void add_base_count_features(features_t& features, const std::vector<double>& counts, const std::string& prefix, const std::string& max_name) {
@@ -691,6 +700,8 @@ std::vector<double> record_to_features(bcf_hdr_t* hdr, bcf1_t* record, const sta
         features["OTHER"+n+"_AR"] = piecewise_normalise(other.ar, min_depth, max_depth); features["OTHER"+n+"_ARC"] = piecewise_normalise(other.arc, min_depth, max_depth); features["OTHER"+n+"_ARCHQ"] = piecewise_normalise(other.archq, min_depth, max_depth); features["OTHER"+n+"_ARE"] = piecewise_normalise(other.are, min_depth, max_depth);
         features["OTHER"+n+"_MIN_ARCHQ"] = piecewise_normalise(other.min_archq, min_depth, max_depth); features["OTHER"+n+"_MIN_AR_OVER_NAR"] = other.min_ar_over_nar; features["OTHER"+n+"_MIN_ARC_OVER_NARC"] = other.min_arc_over_narc; features["OTHER"+n+"_MIN_ARE_OVER_NARE"] = other.min_are_over_nare;
         features["OTHER"+n+"_AAS_ARS_DIFF_TO_LEN"] = other.aas_ars_diff_to_len; features["OTHER"+n+"_XAAS_XARS_DIFF_TO_LEN"] = other.xaas_xars_diff_to_len;
+        features["OTHER"+n+"_AR1_OVER_RR1"] = other.ar1_over_rr1;
+        features["OTHER"+n+"_AR1CMHQSPAN_1"] = other.ar1cmhqspan.first; features["OTHER"+n+"_AR1CMHQSPAN_2"] = other.ar1cmhqspan.second;
         features["OAR"+n+"C"] = piecewise_normalise(oarc, min_depth, max_depth); features["OAR"+n+"CHQ"] = piecewise_normalise(oarchq, min_depth, max_depth); features["OAR"+n+"C_HQ_RATIO"] = oarchq/std::max(1.0, oarc); features["OAR"+n+"E"] = piecewise_normalise(oare, min_depth, max_depth);
     }
 
@@ -761,7 +772,7 @@ std::vector<double> record_to_features(bcf_hdr_t* hdr, bcf1_t* record, const sta
     features["AR2_RR2_CAQ_Z_SCORE"] = calculate_z_score(ar2caq, ar2csq, ar2c, rr2caq, rr2csq, rr2c);
 
 #define ADD_RATIO(NAME, NUM, DEN) features[NAME] = (NUM)/std::max(1.0, (DEN))
-    ADD_RATIO("AR1_OVER_RR1", ar1, ar1+rr1); ADD_RATIO("AR2_OVER_RR2", ar2, ar2+rr2); ADD_RATIO("AR1C_OVER_RR1C", ar1c, ar1c+rr1c); ADD_RATIO("AR2C_OVER_RR2C", ar2c, ar2c+rr2c);
+    features["AR1_OVER_RR1"] = alt_read_fraction(ar1, rr1); ADD_RATIO("AR2_OVER_RR2", ar2, ar2+rr2); ADD_RATIO("AR1C_OVER_RR1C", ar1c, ar1c+rr1c); ADD_RATIO("AR2C_OVER_RR2C", ar2c, ar2c+rr2c);
     ADD_RATIO("AR1CE_OVER_RR1CE", ar1ce, ar1ce+rr1ce); ADD_RATIO("AR2CE_OVER_RR2CE", ar2ce, ar2ce+rr2ce); ADD_RATIO("AR1E_OVER_RR1E", ar1e, ar1e+rr1e); ADD_RATIO("AR2E_OVER_RR2E", ar2e, ar2e+rr2e);
     ADD_RATIO("AR1_OVER_OAR1", ar1, ar1+oar1); ADD_RATIO("AR2_OVER_OAR2", ar2, ar2+oar2); ADD_RATIO("AR1C_OVER_OAR1C", ar1c, ar1c+oar1c); ADD_RATIO("AR2C_OVER_OAR2C", ar2c, ar2c+oar2c);
     ADD_RATIO("AR1CE_OVER_OAR1E", ar1ce, ar1ce+oar1e); ADD_RATIO("AR2CE_OVER_OAR2E", ar2ce, ar2ce+oar2e); ADD_RATIO("AR1E_OVER_OAR1E", ar1e, ar1e+oar1e); ADD_RATIO("AR2E_OVER_OAR2E", ar2e, ar2e+oar2e);
@@ -892,7 +903,7 @@ bcf_srs_t* open_region_reader(const std::string& vcf_fname, const std::string& c
     return reader;
 }
 
-std::unordered_map<std::string, std::vector<alt_read_metrics_t>> load_alt_read_metrics(const std::string& vcf_fname, const std::string& chrom) {
+std::unordered_map<std::string, std::vector<alt_read_metrics_t>> load_alt_read_metrics(const std::string& vcf_fname, const std::string& chrom, int read_len) {
     bcf_srs_t* reader = open_region_reader(vcf_fname, chrom);
     bcf_hdr_t* hdr = reader->readers[0].header;
     double orr_weight = has_legacy_orr_counts(hdr) ? 0 : 1;
@@ -910,14 +921,15 @@ std::unordered_map<std::string, std::vector<alt_read_metrics_t>> load_alt_read_m
         double oar2 = has_oar2 ? get_format_number(hdr, record, "OAR2", 0) : oar1, oar2c = has_oar2 ? get_format_number(hdr, record, "OAR2C", 0) : oar1c, oar2e = has_oar2 ? get_format_number(hdr, record, "OAR2E", 0) : oar1e;
         double orr2 = has_orr2 ? get_format_number(hdr, record, "ORR2", 0) : orr1, orr2c = has_orr2 ? get_format_number(hdr, record, "ORR2C", 0) : orr1c, orr2e = has_orr2 ? get_format_number(hdr, record, "ORR2E", 0) : orr1e;
         std::string id = record->d.id == NULL ? "." : record->d.id;
-        alt_reads_by_vid[normalize_sv_id(id)].push_back({ar1, ar2, ar1c, ar2c, ar1chq, ar2chq, ar1e, ar2e, gt_as_homopolymer(hdr, record), bcf_seqname(hdr, record), record->pos, record_stop(record), rr1+oar1-orr1*orr_weight, rr2+oar2-orr2*orr_weight, rr1c+oar1c-orr1c*orr_weight, rr2c+oar2c-orr2c*orr_weight, rr1e+oar1e-orr1e*orr_weight, rr2e+oar2e-orr2e*orr_weight, consensus_alt_ref_score_diff_to_len(hdr, record, "X"), has_extension_evidence(hdr, record), consensus_alt_ref_score_diff_to_len(hdr, record, ""), has_assembly_evidence(hdr, record), get_indel_repeat_unit(hdr, record)});
+        auto ar1cmhqspan = normalise_mate_coverage_spans(get_count_numbers(hdr, record, "AR1CMHQSPAN", alt_factor, {0, 0}), ar1chq, read_len);
+        alt_reads_by_vid[normalize_sv_id(id)].push_back({ar1, ar2, ar1c, ar2c, ar1chq, ar2chq, ar1e, ar2e, gt_as_homopolymer(hdr, record), bcf_seqname(hdr, record), record->pos, record_stop(record), rr1+oar1-orr1*orr_weight, rr2+oar2-orr2*orr_weight, rr1c+oar1c-orr1c*orr_weight, rr2c+oar2c-orr2c*orr_weight, rr1e+oar1e-orr1e*orr_weight, rr2e+oar2e-orr2e*orr_weight, consensus_alt_ref_score_diff_to_len(hdr, record, "X"), has_extension_evidence(hdr, record), consensus_alt_ref_score_diff_to_len(hdr, record, ""), has_assembly_evidence(hdr, record), get_indel_repeat_unit(hdr, record), alt_read_fraction(ar1, rr1), ar1cmhqspan});
     }
     bcf_sr_destroy(reader);
     return alt_reads_by_vid;
 }
 
 std::map<std::string, model_data_t> process_chrom(const std::string& vcf_fname, const std::string& chrom, const stats_t& stats, const std::map<std::string, model_data_t>& model_definitions) {
-    std::unordered_map<std::string, std::vector<alt_read_metrics_t>> alt_reads_by_vid = load_alt_read_metrics(vcf_fname, chrom);
+    std::unordered_map<std::string, std::vector<alt_read_metrics_t>> alt_reads_by_vid = load_alt_read_metrics(vcf_fname, chrom, get_stat(stats, "read_len", "."));
     std::map<std::string, model_data_t> models = model_definitions;
     bcf_srs_t* reader = open_region_reader(vcf_fname, chrom);
     bcf_hdr_t* hdr = reader->readers[0].header;
