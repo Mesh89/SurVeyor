@@ -40,7 +40,7 @@ The software should finish in a few seconds. Then,
 ```
 bcftools view -H workdir/calls-genotyped.reassigned.stvars.vcf.gz --min-ac=1
 ```
-should output 4 variants: three insertions and one deletion. The insertion at ref2:80000 is a tandem duplication; it is reported as an insertion, and the INFO field GT_AS_DUP gives the duplicated reference interval (ref2:79999-80100). The expected variants are in demo/result.txt
+should output 4 variants: two insertions (ref1:170872 and ref1:714813), one deletion (ref2:30001-50000) and one tandem duplication (ref2:80000-80500). The genotype of the duplication is ./1: SurVeyor reports that the duplication is present, but for duplications longer than approximately one read it does not determine the second allele. The expected variants are in demo/result.txt
 
 ## Data preparation
 
