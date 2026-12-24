@@ -18,8 +18,6 @@ cmd_parser.add_argument('--threads', type=int, default=1, help='Number of thread
 cmd_parser.add_argument('--cross-species', action='store_true', help='Use cross-species model.')
 cmd_args = cmd_parser.parse_args()
 
-training_data, training_gts, training_exact, training_cnu = defaultdict(list), defaultdict(list), defaultdict(list), defaultdict(list)
-
 MODEL_NAMES = (
     "HP", "DEL", "DEL_NOEXL", "DEL_LARGE", "DEL_LARGE_NOEXL", "DUP", "DUP_LARGE", "DUP_LARGE_NOEXL",
     "INS", "INS_TO_DUP", "INS_TO_DUP_LARGE",
@@ -92,21 +90,62 @@ def make_classifier():
         return xgb.XGBClassifier(n_estimators=50, max_depth=7, min_child_weight=42, learning_rate=0.1, n_jobs=cmd_args.threads, random_state=42, tree_method='hist')
     return xgb.XGBClassifier(n_estimators=1000, max_depth=8, min_child_weight=16, learning_rate=0.1, n_jobs=cmd_args.threads, random_state=42, tree_method='hist')
 
-def compute_keep_indices(X):
-    keep_indices = []
-    for i in range(X.shape[1]):
-        col = X[:, i]
-        finite = np.isfinite(col)
-        if finite.sum() == 0:
-            continue
+TRAINING_BLOCK_ROWS = 8192
 
-        finite_vals = col[finite]
-        values_constant = np.all(finite_vals == finite_vals[0])
-        missingness_constant = np.all(finite) or np.all(~finite)
-        if not (values_constant and missingness_constant):
-            keep_indices.append(i)
+def save_training_sample(temp_root, data, gts, exact, cnu):
+    sample_dir = tempfile.mkdtemp(dir=temp_root)
+    paths = {}
+    for model, values in data.items():
+        path = os.path.join(sample_dir, model)
+        # Prune on the original float64 values, including rows with missing GT.
+        finite = np.isfinite(values)
+        minimum = np.min(values, axis=0, where=finite, initial=np.inf)
+        maximum = np.max(values, axis=0, where=finite, initial=-np.inf)
+        known = gts[model] != "./."
+        np.savez(path + ".npz", minimum=minimum, maximum=maximum, missing=~finite.all(axis=0),
+                 gts=gts[model][known], exact=exact[model][known], cnu=cnu[model][known])
+        # XGBoost consumes float32. Write in blocks to bound conversion memory.
+        with open(path + ".bin", "wb") as output:
+            for start in range(0, len(values), TRAINING_BLOCK_ROWS):
+                block = slice(start, start + TRAINING_BLOCK_ROWS)
+                values[block][known[block]].astype(np.float32).tofile(output)
+        paths[model] = path
+    return paths
 
-    return np.array(keep_indices, dtype=np.int32)
+def prepare_model(paths, n_features):
+    minimum = np.full(n_features, np.inf)
+    maximum = np.full(n_features, -np.inf)
+    missing = np.zeros(n_features, dtype=bool)
+    gts, exact, cnu = [], [], []
+    for path in paths:
+        with np.load(path + ".npz") as sample:
+            minimum = np.minimum(minimum, sample["minimum"])
+            maximum = np.maximum(maximum, sample["maximum"])
+            missing |= sample["missing"]
+            gts.append(sample["gts"])
+            exact.append(sample["exact"])
+            cnu.append(sample["cnu"])
+    keep = np.flatnonzero(np.isfinite(minimum) & ((minimum != maximum) | missing))
+    return keep, np.concatenate(gts), np.concatenate(exact), np.concatenate(cnu)
+
+def fit_stage(classifier, paths, keep, mask, labels):
+    # Keep sample and row order identical to the concatenated labels.
+    with tempfile.TemporaryFile(dir=cmd_args.outdir) as stage:
+        offset = 0
+        for path in paths:
+            with open(path + ".bin", "rb") as source:
+                while True:
+                    values = np.fromfile(source, dtype=np.float32, count=TRAINING_BLOCK_ROWS * len(default_feature_names))
+                    if not values.size:
+                        break
+                    values = values.reshape(-1, len(default_feature_names))
+                    if mask is not None:
+                        rows = mask[offset:offset + len(values)]
+                        offset += len(values)
+                        values = values[rows]
+                    np.ascontiguousarray(values[:, keep]).tofile(stage)
+        features = np.memmap(stage, dtype=np.float32, mode="r", shape=(len(labels), len(keep)))
+        classifier.fit(features, labels)
 
 def write_extractor_feature_definitions(feature_dir, feature_names):
     for model_name in MODEL_NAMES:
@@ -223,9 +262,9 @@ def process_vcf(training_prefix, feature_dir, temp_root, extractor_threads, rest
 
     n_variants = sum(len(model_data) for model_data in vcf_training_data.values())
     log(f"Processed training prefix {training_prefix}: {n_variants} variants in {time.time()-start_time:.1f}s")
-    return vcf_training_data, vcf_training_gts, vcf_training_exact, vcf_training_cnu
+    return save_training_sample(temp_root, vcf_training_data, vcf_training_gts, vcf_training_exact, vcf_training_cnu)
 
-if __name__ == '__main__':
+def main(temp_root):
     import multiprocessing
     multiprocessing.set_start_method("spawn", force=True)  # optional but recommended
 
@@ -237,8 +276,6 @@ if __name__ == '__main__':
         cross_species=cmd_args.cross_species,
     )
 
-    os.makedirs(cmd_args.outdir, exist_ok=True)
-    default_feature_names = Classifier.get_default_feature_names()
     log(f"Loaded {len(default_feature_names)} default feature names")
     n_workers = min(cmd_args.threads, len(training_prefixes))
     extractor_threads = max(1, cmd_args.threads // n_workers)
@@ -248,7 +285,7 @@ if __name__ == '__main__':
         write_extractor_feature_definitions(feature_dir, default_feature_names)
         with ProcessPoolExecutor(max_workers=n_workers) as executor:
             future_to_sample = {
-                executor.submit(process_vcf, prefix, feature_dir, cmd_args.outdir, extractor_threads, restrict_to_model_name): (sample_index, prefix)
+                executor.submit(process_vcf, prefix, feature_dir, temp_root, extractor_threads, restrict_to_model_name): (sample_index, prefix)
                 for sample_index, prefix in enumerate(training_prefixes)
             }
             log(f"Submitted all {len(future_to_sample)} training prefixes")
@@ -265,27 +302,10 @@ if __name__ == '__main__':
             future_to_sample.clear()
             log("All training prefixes collected; shutting down worker processes")
 
-    log("Worker processes shut down; organizing extracted arrays by model")
-    for sample_index in range(len(processed_samples)):
-        vcf_training_data, vcf_training_gts, vcf_training_exact, vcf_training_cnu = processed_samples[sample_index]
-        for model in vcf_training_data:
-            training_data[model].append(vcf_training_data[model])
-            training_gts[model].append(vcf_training_gts[model])
-            training_exact[model].append(vcf_training_exact[model])
-            training_cnu[model].append(vcf_training_cnu[model])
-        processed_samples[sample_index] = None
-    del processed_samples, vcf_training_data, vcf_training_gts, vcf_training_exact, vcf_training_cnu
-
-    for model in training_data:
-        n_variants = sum(len(sample_data) for sample_data in training_data[model])
-        input_size_gib = sum(sample_data.nbytes for sample_data in training_data[model])/2**30
-        concatenate_start_time = time.time()
-        log(f"Aggregating model {model}: {n_variants} variants from {len(training_data[model])} samples ({input_size_gib:.2f} GiB of feature data)")
-        training_data[model] = np.concatenate(training_data[model])
-        training_gts[model] = np.concatenate(training_gts[model])
-        training_exact[model] = np.concatenate(training_exact[model])
-        training_cnu[model] = np.concatenate(training_cnu[model])
-        log(f"Aggregated model {model} in {time.time()-concatenate_start_time:.1f}s")
+    training_data = defaultdict(list)
+    for sample in processed_samples:
+        for model, path in sample.items():
+            training_data[model].append(path)
 
     yes_or_no_outdir = os.path.join(cmd_args.outdir, "yes_or_no")
     os.makedirs(yes_or_no_outdir, exist_ok=True)
@@ -305,42 +325,28 @@ if __name__ == '__main__':
     manifest_path = write_training_manifest(cmd_args.outdir, training_manifest)
     print(f"Wrote training manifest to {manifest_path}")
 
-    for model_name in training_data:
-        if cmd_args.model_name != "ALL" and model_name != cmd_args.model_name:
-            continue
-
+    for model_name, paths in training_data.items():
         start_time = time.time()
-
-        all_training_data = training_data[model_name]
-        log(f"Preparing model {model_name}: {all_training_data.shape[0]} variants and {all_training_data.shape[1]} raw features")
-
-        features_names = default_feature_names
-        keep_indices = compute_keep_indices(all_training_data)
+        log(f"Preparing model {model_name} from {len(paths)} samples")
+        keep_indices, gts, exact, cnu = prepare_model(paths, len(default_feature_names))
         if len(keep_indices) == 0:
             raise RuntimeError(f"Model {model_name} has no usable features after pruning.")
-        features_names = [features_names[i] for i in keep_indices]
-
-        known_gt_mask = training_gts[model_name] != "./."
-        training_data[model_name] = training_data[model_name][known_gt_mask]
-        training_gts[model_name] = training_gts[model_name][known_gt_mask]
-        training_exact[model_name] = training_exact[model_name][known_gt_mask]
-        training_cnu[model_name] = training_cnu[model_name][known_gt_mask]
-        training_data[model_name] = training_data[model_name][:, keep_indices]
-        if len(training_data[model_name]) == 0:
+        features_names = [default_feature_names[i] for i in keep_indices]
+        if len(gts) == 0:
             raise RuntimeError(f"Model {model_name} has no non-missing training examples.")
 
         end_time = time.time()
         print(f"Preprocessing for model {model_name} took {end_time - start_time} seconds")
 
-        training_labels = np.array([0 if x == "0/0" else 1 for x in training_gts[model_name]])
+        training_labels = (gts != "0/0").astype(np.int32)
         unique_labels = np.unique(training_labels)
         if len(unique_labels) == 1:
             raise RuntimeError(f"Only one label ({unique_labels[0]}) present in yes/no training data for model {model_name}. Cannot train the first-stage classifier.")
 
         start_time = time.time()
-        log(f"Training yes/no classifier for {model_name} on {len(training_data[model_name])} variants and {len(features_names)} features")
+        log(f"Training yes/no classifier for {model_name} on {len(gts)} variants and {len(features_names)} features")
         classifier = make_classifier()
-        classifier.fit(training_data[model_name], training_labels)
+        fit_stage(classifier, paths, keep_indices, None, training_labels)
         log(f"Finished yes/no classifier for {model_name} in {time.time()-start_time:.1f}s")
 
         importances = classifier.feature_importances_
@@ -353,11 +359,10 @@ if __name__ == '__main__':
         classifier.save_model(model_fname)
         write_features_file(model_fname, features_names)
 
-        known_positive_mask = gt_is_known_positive_array(training_gts[model_name])
-        positive_training_data = training_data[model_name][known_positive_mask]
-        positive_training_labels = np.array([gt_stage_label(gt) for gt in training_gts[model_name][known_positive_mask]], dtype=np.int32)
+        known_positive_mask = gt_is_known_positive_array(gts)
+        positive_training_labels = np.array([gt_stage_label(gt) for gt in gts[known_positive_mask]], dtype=np.int32)
 
-        if len(positive_training_data) == 0:
+        if len(positive_training_labels) == 0:
             raise RuntimeError(f"No known positive training examples found for model {model_name}. Cannot train the GT-stage classifier.")
 
         unique_labels = np.unique(positive_training_labels)
@@ -367,9 +372,9 @@ if __name__ == '__main__':
         unique, counts = np.unique(positive_training_labels, return_counts=True)
 
         gt_start_time = time.time()
-        log(f"Training GT classifier for {model_name} on {len(positive_training_data)} positive variants")
+        log(f"Training GT classifier for {model_name} on {len(positive_training_labels)} positive variants")
         classifier = make_classifier()
-        classifier.fit(positive_training_data, positive_training_labels)
+        fit_stage(classifier, paths, keep_indices, known_positive_mask, positive_training_labels)
         log(f"Finished GT classifier for {model_name} in {time.time()-gt_start_time:.1f}s")
 
         model_fname = os.path.join(gts_outdir, model_name + ".ubj")
@@ -385,10 +390,9 @@ if __name__ == '__main__':
         classifier.save_model(model_fname)
         write_features_file(model_fname, features_names)
 
-        known_het_mask = gt_is_known_het_array(training_gts[model_name])
-        eref_training_data = training_data[model_name][known_het_mask]
+        known_het_mask = gt_is_known_het_array(gts)
         eref_training_labels = np.array(
-            [gt_eref_label(gt) for gt in training_gts[model_name][known_het_mask]],
+            [gt_eref_label(gt) for gt in gts[known_het_mask]],
             dtype=np.int32
         )
 
@@ -400,9 +404,9 @@ if __name__ == '__main__':
         if len(eref_stage_classes) >= 2:
             write_features_file(model_fname, features_names)
             eref_start_time = time.time()
-            log(f"Training EREFA classifier for {model_name} on {len(eref_training_data)} heterozygous variants")
+            log(f"Training EREFA classifier for {model_name} on {len(eref_training_labels)} heterozygous variants")
             classifier = make_classifier()
-            classifier.fit(eref_training_data, eref_training_labels)
+            fit_stage(classifier, paths, keep_indices, known_het_mask, eref_training_labels)
             log(f"Finished EREFA classifier for {model_name} in {time.time()-eref_start_time:.1f}s")
 
             importances = classifier.feature_importances_
@@ -415,11 +419,10 @@ if __name__ == '__main__':
 
         if model_name == "HP" or model_name.startswith("DEL") or model_name.startswith("INS"):
             exact_start_time = time.time()
-            positive_mask = gt_has_alt_array(training_gts[model_name])
-            exact_training_data = training_data[model_name][positive_mask]
-            exact_training_labels = training_exact[model_name][positive_mask].astype(int)
+            positive_mask = gt_has_alt_array(gts)
+            exact_training_labels = exact[positive_mask].astype(int)
 
-            if len(exact_training_data) == 0:
+            if len(exact_training_labels) == 0:
                 raise RuntimeError(f"No positive {model_name} examples found. Cannot train exact-stage classifier.")
 
             unique_labels = np.unique(exact_training_labels)
@@ -432,9 +435,9 @@ if __name__ == '__main__':
             n_exact = np.sum(exact_training_labels == 1)
             n_inexact = np.sum(exact_training_labels == 0)
 	            
-            log(f"Training exact classifier for {model_name} on {len(exact_training_data)} positive variants ({n_exact} exact, {n_inexact} inexact)")
+            log(f"Training exact classifier for {model_name} on {len(exact_training_labels)} positive variants ({n_exact} exact, {n_inexact} inexact)")
             classifier = make_classifier()
-            classifier.fit(exact_training_data, exact_training_labels)
+            fit_stage(classifier, paths, keep_indices, positive_mask, exact_training_labels)
             log(f"Finished exact classifier for {model_name} in {time.time()-exact_start_time:.1f}s")
 
             importances = classifier.feature_importances_
@@ -454,11 +457,10 @@ if __name__ == '__main__':
             importance_fname = os.path.join(cnu_outdir, model_name + ".importance.txt")
             remove_model_artifacts(model_fname, importance_fname)
 
-            cnu_mask = gt_has_alt_array(training_gts[model_name]) & (training_cnu[model_name] >= 0)
-            cnu_training_data = training_data[model_name][cnu_mask]
-            cnu_training_labels = training_cnu[model_name][cnu_mask]
+            cnu_mask = gt_has_alt_array(gts) & (cnu >= 0)
+            cnu_training_labels = cnu[cnu_mask]
 
-            if len(cnu_training_data) == 0:
+            if len(cnu_training_labels) == 0:
                 raise RuntimeError(f"No positive {model_name} examples with known CNU labels found. Cannot train the CNU-stage classifier.")
 
             unique_labels = np.unique(cnu_training_labels)
@@ -469,9 +471,9 @@ if __name__ == '__main__':
                 )
 
             n_unresolved = np.sum(cnu_training_labels == 1)
-            log(f"Training CNU classifier for {model_name} on {len(cnu_training_data)} positive variants ({n_unresolved} with unresolved copy number)")
+            log(f"Training CNU classifier for {model_name} on {len(cnu_training_labels)} positive variants ({n_unresolved} with unresolved copy number)")
             classifier = xgb.XGBClassifier(n_estimators=600, max_depth=6, learning_rate=0.05, subsample=0.8, colsample_bytree=0.6, n_jobs=cmd_args.threads, random_state=0, tree_method='hist')
-            classifier.fit(cnu_training_data, cnu_training_labels)
+            fit_stage(classifier, paths, keep_indices, cnu_mask, cnu_training_labels)
             log(f"Finished CNU classifier for {model_name} in {time.time()-cnu_start_time:.1f}s")
 
             importances = classifier.feature_importances_
@@ -485,3 +487,12 @@ if __name__ == '__main__':
 
         end_time = time.time()
         print(f"Training for model {model_name} took {end_time - start_time} seconds")
+        for path in paths:
+            os.remove(path + ".bin")
+            os.remove(path + ".npz")
+
+if __name__ == '__main__':
+    os.makedirs(cmd_args.outdir, exist_ok=True)
+    default_feature_names = Classifier.get_default_feature_names()
+    with tempfile.TemporaryDirectory(prefix=".surveyor-training-", dir=cmd_args.outdir) as temp_root:
+        main(temp_root)
