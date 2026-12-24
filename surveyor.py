@@ -1,7 +1,7 @@
 import sys, os, argparse, hashlib, pysam, timeit, shutil, shlex
 from run_classifier import Classifier
-
-VERSION = "1.1"
+from training_manifest import check_model_version
+from version import VERSION
 
 def valid_min_sv_size(arg):
     try:
@@ -333,6 +333,12 @@ def validate_bam_reference_compatibility(bam_fname, reference_fname, sampling_re
     finally:
         bam_file.close()
         reference_fasta.close()
+
+if cmd_args.command in ('call', 'genotype') and cmd_args.ml_model is not None:
+    try:
+        check_model_version(cmd_args.ml_model)
+    except RuntimeError as error:
+        fail(str(error))
 
 if cmd_args.command in ('call', 'genotype') and not cmd_args.skip_bam_ref_validation:
     validate_bam_reference_compatibility(cmd_args.bam_file, cmd_args.reference, cmd_args.sampling_regions)

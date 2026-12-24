@@ -3,6 +3,8 @@ import json
 import os
 import re
 
+from version import VERSION
+
 
 MANIFEST_FILENAME = "training_manifest.json"
 VCF_HEADER_KEY = "SurVeyorTrainingSetSHA256"
@@ -63,6 +65,7 @@ def build_training_manifest(training_prefixes, model_name, cross_species):
 
     return {
         "manifest_version": 1,
+        "surveyor_version": VERSION,
         "hash_algorithm": "sha256",
         "training_set_sha256": hashlib.sha256(training_set_payload).hexdigest(),
         "model_name": model_name,
@@ -82,18 +85,49 @@ def write_training_manifest(output_dir, manifest):
     return manifest_path
 
 
-def load_training_set_sha256(model_dir):
-    manifest_path = os.path.join(model_dir, MANIFEST_FILENAME)
-    if not os.path.exists(manifest_path):
-        return None
-
+def _read_training_manifest(manifest_path):
     try:
         with open(manifest_path, encoding="utf-8") as input_file:
             manifest = json.load(input_file)
-    except (OSError, json.JSONDecodeError) as error:
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as error:
         raise RuntimeError(
-            f"Could not read training manifest: {manifest_path}"
+            f"Could not read training manifest: {manifest_path}: {error}"
         ) from error
+    if not isinstance(manifest, dict):
+        raise RuntimeError(f"Expected a JSON object in training manifest: {manifest_path}")
+    return manifest
+
+
+def check_model_version(model_dir):
+    manifest_path = os.path.join(model_dir, MANIFEST_FILENAME)
+    manifest = _read_training_manifest(manifest_path)
+    release_url = f"https://github.com/Mesh89/SurVeyor/releases/tag/{VERSION}"
+    if manifest is None:
+        raise RuntimeError(
+            f"Error: {manifest_path} was not found. Check that --ml-model is the "
+            f"uncompressed trained-model directory from the SurVeyor {VERSION} release: {release_url}"
+        )
+
+    model_version = manifest.get("surveyor_version")
+    if not isinstance(model_version, str) or not model_version.strip():
+        reason = "this model does not say which SurVeyor version it is for"
+    elif model_version.split(".")[:2] != VERSION.split(".")[:2]:
+        reason = f"this model is for SurVeyor {model_version}"
+    else:
+        return
+    raise RuntimeError(
+        f"Error: {reason}, but you are running SurVeyor {VERSION}. "
+        f"Download trained-model.zip from {release_url}"
+    )
+
+
+def load_training_set_sha256(model_dir):
+    manifest_path = os.path.join(model_dir, MANIFEST_FILENAME)
+    manifest = _read_training_manifest(manifest_path)
+    if manifest is None:
+        return None
 
     training_set_sha256 = manifest.get("training_set_sha256")
     if (
