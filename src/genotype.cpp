@@ -274,7 +274,7 @@ void annotate_hp_stutter(open_samFile_t* bam_file, const std::string& contig_nam
         for (const auto& observation : h) n += observation.second;
         const std::vector<int>& G = run->allele_lengths;
         std::vector<int> T = candidate_true_lengths(h, G);
-        std::vector<double> factors = hp_stutter_count_factors(profile, run->base, h, G, T).count_preserving;
+        std::vector<double> factors = hp_stutter_count_factors(profile, run->base, h, G, T);
         double ref_factor = factors[std::lower_bound(G.begin(), G.end(), R) - G.begin()];
         for (const auto& record : run->records) {
             record.first->hp_run_s = hp_stutter_run_score(profile, run->base, h, T, record.second);
