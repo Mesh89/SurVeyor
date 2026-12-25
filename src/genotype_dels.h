@@ -177,6 +177,7 @@ del_read_evidence_t collect_cached_del_read_evidence(deletion_t* del, open_samFi
 
 void write_aligned_del_read_evidence(deletion_t* del, open_samFile_t* bam_file, char* contig_seq, hts_pos_t contig_len, stats_t& stats, config_t& config, evidence_logger_t& evidence_logger, interchrom_mate_check_t& mates, int worker) {
     mate_alt_context_t mate_context;
+    std::vector<pending_mate_alt_t> pending_mates;
     int del_start = del->start + 1, del_end = del->end + 1;
     del_read_alignment_sequences_t sequences = build_del_read_alignment_sequences(del, contig_seq, contig_len, del_start, del_end, stats);
     const del_read_alignment_targets_t& targets = sequences.targets;
@@ -222,8 +223,15 @@ void write_aligned_del_read_evidence(deletion_t* del, open_samFile_t* bam_file, 
         bool alt_spans_bp2 = alt_aln.ref_begin < alt_right_flank_pos && alt_aln.ref_end >= alt_right_flank_pos;
         bool alt_better = alt_aln.sw_score > ref_aln_score && (alt_spans_bp1 || alt_spans_bp2);
         if (alt_better) {
-            if (quality_passes_original_bam_alt_veto(read, contig_seq, contig_len, encoded, alt_aln.sw_score) &&
-                (!cross || mates.supports(worker,del,read,{mate_anchor(read,alt_aln,-targets.alt_lh_len)},stats.max_is,stats.read_len,contig_seq,contig_len,config,mate_context))) {
+            if (quality_passes_original_bam_alt_veto(read, contig_seq, contig_len, encoded, alt_aln.sw_score)) {
+                if (cross) {
+                    auto offset = mate_anchor(read, alt_aln, -targets.alt_lh_len);
+                    if (mates.defer(pending_mates, del, row.read, {offset, HTS_POS_MAX},
+                                    {alt_spans_bp1 ? int(alt_aln.sw_score) : 0, alt_spans_bp2 ? int(alt_aln.sw_score) : 0},
+                                    {alt_aln.ref_begin, alt_aln.ref_begin})) return;
+                    if (!mates.supports(worker, del, read, {offset}, stats.max_is, stats.read_len,
+                                        contig_seq, contig_len, config, mate_context)) return;
+                }
                 if (alt_spans_bp1) {
                     alt_bp1_reads.push_back(row.read);
                     alt_bp1_scores.push_back(alt_aln.sw_score);
@@ -292,6 +300,7 @@ void write_aligned_del_read_evidence(deletion_t* del, open_samFile_t* bam_file, 
     bam_destroy1(read);
     hts_itr_destroy(iter);
     if (del->sample_info.too_deep) return;
+    mates.enqueue(worker, pending_mates, evidence_logger, stats, config);
 
     evidence_logger.log_reads_associations(del->chr, del->id, 1, alt_bp1_reads, alt_bp1_scores, alt_bp1_positions);
     evidence_logger.log_reads_associations(del->chr, del->id, 2, alt_bp2_reads, alt_bp2_scores, alt_bp2_positions);

@@ -116,6 +116,7 @@ ins_read_evidence_t get_cached_ins_read_evidence(insertion_t* ins, bam1_t* read,
 
 void write_aligned_ins_read_evidence(insertion_t* ins, open_samFile_t* bam_file, char* contig_seq, hts_pos_t contig_len, stats_t& stats, config_t& config, evidence_logger_t& evidence_logger, interchrom_mate_check_t& mates, int worker) {
     mate_alt_context_t mate_context;
+    std::vector<pending_mate_alt_t> pending_mates;
     ins_alignment_targets_t targets = build_ins_alignment_targets(ins, contig_seq, contig_len, stats);
     std::stringstream l_region, r_region;
     l_region << ins->chr << ":" << targets.ref_bp1_start << "-" << targets.ref_bp1_end;
@@ -162,6 +163,9 @@ void write_aligned_ins_read_evidence(insertion_t* ins, open_samFile_t* bam_file,
             if (alt_eligible && (first || second) && mapped_interchrom_pair(read)) {
                 hts_pos_t left = first ? mate_anchor(read,alt1_aln,-targets.alt_bp1_pos) : HTS_POS_MAX;
                 hts_pos_t right = second ? mate_anchor(read,alt2_aln,hts_pos_t(ins->ins_seq.size())-targets.alt_bp2_pos) : HTS_POS_MAX;
+                if (mates.defer(pending_mates, ins, row.read, {left, right},
+                                {first ? int(alt1_aln.sw_score) : 0, second ? int(alt2_aln.sw_score) : 0},
+                                {alt1_aln.ref_begin, alt2_aln.ref_begin})) return;
                 alt_eligible = mates.supports(worker,ins,read,{left,right},stats.max_is,stats.read_len,contig_seq,contig_len,config,mate_context);
             }
             if (alt_eligible && alt1_aln.sw_score >= alt2_aln.sw_score && alt1_covers_bp1) {
@@ -217,6 +221,7 @@ void write_aligned_ins_read_evidence(insertion_t* ins, open_samFile_t* bam_file,
     bam_destroy1(read);
     hts_itr_destroy(iter);
     if (ins->sample_info.too_deep) return;
+    mates.enqueue(worker, pending_mates, evidence_logger, stats, config);
 
     evidence_logger.log_reads_associations(ins->chr, ins->id, 1, alt_bp1_reads, alt_bp1_scores, alt_bp1_positions);
     evidence_logger.log_reads_associations(ins->chr, ins->id, 2, alt_bp2_reads, alt_bp2_scores, alt_bp2_positions);
