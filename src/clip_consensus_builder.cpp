@@ -334,6 +334,17 @@ struct sync_hts_reader_t {
     }
 };
 
+static int score_read_placement(const std::string& r0_seq, const std::string& r_seq, int offset, int& mismatches) {
+    int first = std::max(0, offset), second = std::max(0, -offset);
+    int overlap = std::min(int(r0_seq.size()) - first, int(r_seq.size()) - second);
+    if (overlap < 30) {
+        mismatches = 0;
+        return -999;
+    }
+    mismatches = number_of_mismatches_fast(r0_seq.data() + first, r_seq.data() + second, overlap, INT32_MAX);
+    return overlap - 5 * mismatches;
+}
+
 std::vector<hts_pos_t> get_read_start_offsets(std::deque<bam1_t*>& reads, clip_read_cache_t& read_cache) {
     std::vector<hts_pos_t> read_start_offsets;
     if (reads.empty()) return read_start_offsets;
@@ -362,6 +373,35 @@ std::vector<hts_pos_t> get_read_start_offsets(std::deque<bam1_t*>& reads, clip_r
         int offset2 = end_offset - (r->core.l_qseq - reads[0]->core.l_qseq);
         int offset2_score = score_offset(offset2);
         read_start_offsets.push_back(offset1_score >= offset2_score ? offset1 : offset2);
+    }
+
+    // Opposite clips across an indel can displace both alignment-based offsets.
+    if (reads.size() >= 3 && reads.size() <= 48) {
+        for (size_t i = 1; i < reads.size(); i++) {
+            bam1_t* r = reads[i];
+            if (!is_clipped(r, config.min_clip_len) && !is_clipped(reads.front(), config.min_clip_len)) continue;
+
+            const std::string& r_seq = read_cache.sequence(r);
+            int original_offset = read_start_offsets[i], mismatches;
+            int original_score = score_read_placement(r0_seq, r_seq, original_offset, mismatches);
+            if (mismatches < 5) continue;
+
+            int best_offset = original_offset, best_score = original_score, second_best_score = -999;
+            for (int offset = original_offset - 49; offset <= original_offset + 49; offset++) {
+                if (offset == original_offset) continue;
+                int score = score_read_placement(r0_seq, r_seq, offset, mismatches);
+                if (score > best_score) {
+                    second_best_score = best_score;
+                    best_score = score;
+                    best_offset = offset;
+                } else {
+                    second_best_score = std::max(second_best_score, score);
+                }
+            }
+            if (best_score - original_score >= 10 && best_score - second_best_score >= 5 && best_score >= 25) {
+                read_start_offsets[i] = best_offset;
+            }
+        }
     }
     make_offsets_nonnegative(read_start_offsets);
     return read_start_offsets;
