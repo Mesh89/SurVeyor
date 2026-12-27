@@ -486,6 +486,23 @@ std::vector<std::string> assemble_sequences(std::string contig_name, std::shared
 	return assembled_sequences;
 }
 
+bool copies_opposite_reference_flank(const sv_t& sv, const std::string& left, const std::string& right, const char* ref, int ref_len) {
+	if (sv.start != sv.end || sv.start < 0 || sv.start >= ref_len) return false;
+	size_t sep = sv.ins_seq.find('-');
+	if (sep == std::string::npos || sep == 0 || sep+1 == sv.ins_seq.length()) return false;
+
+	// For X+L and R+Y, both tips must agree with L-R and leave nonempty X and Y.
+	std::string L = sv.ins_seq.substr(0, sep), R = sv.ins_seq.substr(sep+1);
+	if (L.find_first_not_of("ACGT") != std::string::npos || R.find_first_not_of("ACGT") != std::string::npos) return false;
+	if (left.length() <= L.length() || right.length() <= R.length()) return false;
+	size_t x_len = left.length()-L.length(), y_len = right.length()-R.length();
+	if (left.compare(x_len, L.length(), L) != 0 || right.compare(0, R.length(), R) != 0) return false;
+
+	size_t cut = sv.start+1;
+	if (L.length() <= y_len && L.length() <= ref_len-cut && right.compare(R.length(), L.length(), L) == 0 && L.compare(0, L.length(), ref+cut, L.length()) == 0) return true;
+	return R.length() <= x_len && R.length() <= cut && left.compare(x_len-R.length(), R.length(), R) == 0 && R.compare(0, R.length(), ref+cut-R.length(), R.length()) == 0;
+}
+
 std::shared_ptr<sv_t> finalize_de_novo_insertion_from_junction(std::shared_ptr<sv_t> chosen_ins, const std::string& full_assembled_seq,
 		std::shared_ptr<insertion_cluster_t> r_cluster, std::shared_ptr<insertion_cluster_t> l_cluster,
 		std::unordered_map<std::string, std::string>& mateseqs, std::unordered_map<std::string, std::string>& matequals, config_t& config) {
@@ -700,6 +717,8 @@ std::shared_ptr<sv_t> detect_de_novo_insertion(std::string& contig_name, chr_seq
 			remap_region_start, remap_region_end, remap_region_start, remap_region_end, aligner_to_base, 0, 0, stats, config, junction_remap_mode_t::assembly);
 		bool sv1_is_ins = !svs1.empty() && svs1[0]->svtype() == "INS" && svs1[0]->svsize() >= config.min_assembled_ins_size;
 		bool sv2_is_ins = !svs2.empty() && svs2[0]->svtype() == "INS" && svs2[0]->svsize() >= config.min_assembled_ins_size;
+		if (sv1_is_ins && copies_opposite_reference_flank(*svs1[0], assembled_sequence, assembled_sequences[1], contig_seq, contig_len)) sv1_is_ins = false;
+		if (sv2_is_ins && copies_opposite_reference_flank(*svs2[0], assembled_sequences[1], assembled_sequence, contig_seq, contig_len)) sv2_is_ins = false;
 		if (sv1_is_ins && !sv2_is_ins) {
 			chosen_ins = svs1[0];
 		} else if (!sv1_is_ins && sv2_is_ins) {
