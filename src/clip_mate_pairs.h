@@ -2,8 +2,9 @@
 #define CLIP_MATE_PAIRS_H_
 
 #include <map>
-#include <htslib/synced_bcf_reader.h>
+#include <unordered_map>
 
+#include "parallel_vcf.h"
 #include "sam_utils.h"
 #include "vcf_utils.h"
 
@@ -14,42 +15,55 @@ struct split_read_junction_t {
 
 using split_read_junctions_t = std::multimap<hts_pos_t, split_read_junction_t>;
 
-void load_split_read_junctions(const std::string& fname, const std::string& contig_name, const char* reference, hts_pos_t ref_len,
-        int read_len, split_read_junctions_t& right, split_read_junctions_t& left) {
-    std::unique_ptr<bcf_srs_t, decltype(&bcf_sr_destroy)> reader(bcf_sr_init(), &bcf_sr_destroy);
-    bcf_sr_set_opt(reader.get(), BCF_SR_REQUIRE_IDX);
-    std::string region = "{"+contig_name+"}";
-    std::string error = "Failed to read " + fname + " for contig " + contig_name + ": ";
-    if (bcf_sr_set_regions(reader.get(), region.c_str(), 0) < 0 || !bcf_sr_add_reader(reader.get(), fname.c_str())) {
-        throw std::runtime_error(error + bcf_sr_strerror(reader->errnum));
-    }
+// The junctions of the precise split-read calls of a contig, by the position of their right-clipped and left-clipped breakpoints.
+struct contig_split_read_junctions_t {
+    split_read_junctions_t right, left;
+};
 
-    bcf_hdr_t* hdr = bcf_sr_get_header(reader.get(), 0);
-    while (bcf_sr_next_line(reader.get())) {
-        bcf1_t* record = bcf_sr_get_line(reader.get(), 0);
-        bcf_unpack(record, BCF_UN_STR);
-        // Only precise split-read calls explain clipped sequence across a junction.
-        if (!strstr(record->d.id, "_SR_") || bcf_get_info(hdr, record, "IMPRECISE") || get_sv_info_str(hdr, record, "SOURCE") == "DP-DP") continue;
-        std::string type = get_sv_info_str(hdr, record, "SVTYPE");
-        if (type != "INS" && type != "DEL" && type != "RPL" && type != "DUP") continue;
+std::unordered_map<std::string, contig_split_read_junctions_t> load_split_read_junctions(const std::string& fname, chr_seqs_map_t& contigs, int read_len, int n_threads) {
+    struct junction_t {
+        std::string contig_name;
+        hts_pos_t right_bp, left_bp;
+        split_read_junction_t right, left;
+    };
+    typedef std::vector<junction_t> junctions_t;
+    std::unordered_map<std::string, contig_split_read_junctions_t> junctions_by_contig;
+    vcf_workers_t workers(n_threads);
+    vcf_reader_t reader(fname, workers);
+    reader.read<junctions_t>(
+        [&contigs, read_len](bcf_hdr_t* hdr, bcf1_t* record, junctions_t& junctions) {
+            bcf_unpack(record, BCF_UN_STR);
+            // Only precise split-read calls explain clipped sequence across a junction.
+            if (!strstr(record->d.id, "_SR_") || bcf_get_info(hdr, record, "IMPRECISE") || get_sv_info_str(hdr, record, "SOURCE") == "DP-DP") return;
+            std::string type = get_sv_info_str(hdr, record, "SVTYPE");
+            if (type != "INS" && type != "DEL" && type != "RPL" && type != "DUP") return;
 
-        hts_pos_t pos = record->pos, end = get_sv_end(hdr, record);
-        // In a tandem duplication the reference leaves at END and resumes just after POS.
-        hts_pos_t right_bp = (type == "DUP" ? end : pos)+1;
-        hts_pos_t left_bp = (type == "DUP" ? pos : end)+1;
-        hts_pos_t flank = read_len+6;
-        hts_pos_t left_len = std::min(flank, right_bp), right_len = std::min(flank, ref_len-left_bp);
-        auto haplotype = std::make_shared<std::string>(reference+right_bp-left_len, left_len);
-        std::string inserted = get_ins_seq(hdr, record);
-        for (char& base : inserted) base = std::toupper(static_cast<unsigned char>(base));
-        haplotype->append(inserted);
-        hts_pos_t left_offset = haplotype->size();
-        haplotype->append(reference+left_bp, right_len);
-        // BAM breakpoints and offsets both mark the boundary between two bases.
-        right.emplace(right_bp, split_read_junction_t{haplotype, left_len});
-        left.emplace(left_bp, split_read_junction_t{haplotype, left_offset});
-    }
-    if (reader->errnum) throw std::runtime_error(error + bcf_sr_strerror(reader->errnum));
+            std::string contig_name = bcf_seqname_safe(hdr, record);
+            const char* reference = contigs.get_seq(contig_name);
+            hts_pos_t ref_len = contigs.get_len(contig_name);
+            hts_pos_t pos = record->pos, end = get_sv_end(hdr, record);
+            // In a tandem duplication the reference leaves at END and resumes just after POS.
+            hts_pos_t right_bp = (type == "DUP" ? end : pos)+1;
+            hts_pos_t left_bp = (type == "DUP" ? pos : end)+1;
+            hts_pos_t flank = read_len+6;
+            hts_pos_t left_len = std::min(flank, right_bp), right_len = std::min(flank, ref_len-left_bp);
+            auto haplotype = std::make_shared<std::string>(reference+right_bp-left_len, left_len);
+            std::string inserted = get_ins_seq(hdr, record);
+            for (char& base : inserted) base = std::toupper(static_cast<unsigned char>(base));
+            haplotype->append(inserted);
+            hts_pos_t left_offset = haplotype->size();
+            haplotype->append(reference+left_bp, right_len);
+            // BAM breakpoints and offsets both mark the boundary between two bases.
+            junctions.push_back({contig_name, right_bp, left_bp, {haplotype, left_len}, {haplotype, left_offset}});
+        },
+        [&junctions_by_contig](junctions_t& junctions) {
+            for (const junction_t& junction : junctions) {
+                contig_split_read_junctions_t& contig_junctions = junctions_by_contig[junction.contig_name];
+                contig_junctions.right.emplace(junction.right_bp, junction.right);
+                contig_junctions.left.emplace(junction.left_bp, junction.left);
+            }
+        });
+    return junctions_by_contig;
 }
 
 bool split_read_explains_clip(bam1_t* read, bool left, int clip_len, int aligned_len, const split_read_junctions_t& junctions) {

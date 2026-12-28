@@ -6,7 +6,10 @@
 #include <set>
 #include <map>
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <sstream>
@@ -1064,7 +1067,7 @@ int dfs(int curr_idx, std::vector<std::vector<int> >& dependencies, std::vector<
     return 0;
 }
 
-void find_insertions(int id, int contig_id, int comp_id, std::vector<cc_v_distance_t> cc_v_distances, bam_hdr_t* hdr,
+void find_insertions(int id, int contig_id, int comp_id, std::vector<cc_v_distance_t>& cc_v_distances, bam_hdr_t* hdr,
                      std::shared_ptr<std::unordered_map<std::string, std::string>> mateseqs,
                      std::shared_ptr<std::unordered_map<std::string, std::string>> matequals, bam_pool_t& flank_bam_pool) {
 
@@ -1168,13 +1171,11 @@ void prefetch_bam_contig(open_samFile_t* reader, const std::string& contig_name,
     }
     off_t offset = begin >> 16, length = (end >> 16)-(begin >> 16)+65536;
     sam_itr_destroy(iter);
-    spec_thread_pool->push([bam_fname, offset, length](int) {
-        int fd = open(bam_fname.c_str(), O_RDONLY);
-        if (fd >= 0) {
-            posix_fadvise(fd, offset, length, POSIX_FADV_WILLNEED);
-            close(fd);
-        }
-    });
+    int fd = open(bam_fname.c_str(), O_RDONLY);
+    if (fd >= 0) {
+        posix_fadvise(fd, offset, length, POSIX_FADV_WILLNEED);
+        close(fd);
+    }
 #endif
 }
 
@@ -1264,7 +1265,19 @@ void add_stable_cluster_pairs(const std::vector<std::shared_ptr<insertion_cluste
     }
 }
 
-void find_contig_insertions(int contig_id, ctpl::thread_pool& thread_pool, std::vector<std::future<void> >& futures, bam_pool_t& flank_bam_pool, open_samFile_t* prefetch_reader) {
+// Pairs of clusters of a contig, in groups that share no cluster, and the data needed to evaluate them.
+struct contig_pairs_t {
+    int contig_id;
+    std::vector<std::vector<cc_v_distance_t>> batches;
+    std::vector<int> batch_ids;
+    std::shared_ptr<bam_hdr_t> header;
+    std::shared_ptr<std::unordered_map<std::string, std::string>> mateseqs, matequals;
+};
+
+contig_pairs_t find_contig_pairs(int contig_id, const std::unordered_map<std::string, contig_split_read_junctions_t>& split_read_junctions, open_samFile_t* bam_reader, const std::string& bam_fname) {
+
+    contig_pairs_t pairs;
+    pairs.contig_id = contig_id;
 
     std::string r_dc_fname = workdir + "/workspace/fwd-stable/" + std::to_string(contig_id) + ".noremap.bam";
     std::string l_dc_fname = workdir + "/workspace/rev-stable/" + std::to_string(contig_id) + ".noremap.bam";
@@ -1389,10 +1402,10 @@ void find_contig_insertions(int contig_id, ctpl::thread_pool& thread_pool, std::
     std::vector<std::shared_ptr<insertion_cluster_t>> r_mate_clusters, l_mate_clusters;
     {
         std::string contig_name = contig_map.get_name(contig_id);
-        split_read_junctions_t right_junctions, left_junctions;
-        load_split_read_junctions(workdir + "/intermediate_results/sr_dp.vcf.gz", contig_name, contigs.get_seq(contig_name),
-            contigs.get_len(contig_name), stats.read_len, right_junctions, left_junctions);
-        auto clip_mates = collect_clip_mate_pairs(clipped_fname, contig_name, right_junctions, left_junctions, prefetch_reader,
+        static const contig_split_read_junctions_t no_junctions;
+        auto junctions_it = split_read_junctions.find(contig_name);
+        const contig_split_read_junctions_t& junctions = junctions_it == split_read_junctions.end() ? no_junctions : junctions_it->second;
+        auto clip_mates = collect_clip_mate_pairs(clipped_fname, contig_name, junctions.right, junctions.left, bam_reader,
             r_dc_file.get(), l_dc_file.get(), pairs_fnames, mateseqs_fname, config, stats);
         if (!clip_mates.right.empty()) r_mate_clusters = cluster_reads(r_dc_file.get(), contig_id, clip_mates.right);
         if (!clip_mates.left.empty()) l_mate_clusters = cluster_reads(l_dc_file.get(), contig_id, clip_mates.left);
@@ -1483,7 +1496,7 @@ void find_contig_insertions(int contig_id, ctpl::thread_pool& thread_pool, std::
             if (!observed_pos_in_pq_for_clusters.count(cluster)) cluster->deallocate_reads();
         }
     }
-    if (pq.empty()) return;
+    if (pq.empty()) return pairs;
 
     // find connected components
     std::vector<int> dfs_labels(pq.size(), -1);
@@ -1503,25 +1516,25 @@ void find_contig_insertions(int contig_id, ctpl::thread_pool& thread_pool, std::
     }
     pq.clear();
 
-    bam_hdr_t* header = bam_hdr_dup((l_dc_file ? l_dc_file.get() : (r_dc_file ? r_dc_file.get() : prefetch_reader))->header);
-    prefetch_bam_contig(prefetch_reader, contig_map.get_name(contig_id), flank_bam_pool.bam_fname);
+    pairs.header.reset(bam_hdr_dup((l_dc_file ? l_dc_file.get() : (r_dc_file ? r_dc_file.get() : bam_reader))->header), bam_hdr_destroy);
+    pairs.mateseqs = mateseqs;
+    pairs.matequals = matequals;
+    prefetch_bam_contig(bam_reader, contig_map.get_name(contig_id), bam_fname);
 
     int MIN_COMP_SIZE = 1000;
-    std::vector<std::vector<cc_v_distance_t> > batches(1);
+    std::vector<cc_v_distance_t> curr_batch;
     for (int comp_id = 0; comp_id < cc_v_distances_components.size(); comp_id++) {
         std::vector<cc_v_distance_t>& cc_v_distances_component = cc_v_distances_components[comp_id];
         std::stable_sort(cc_v_distances_component.begin(), cc_v_distances_component.end(), compare_cluster_pairs);
 
-        std::vector<cc_v_distance_t>& curr_batch = batches.back();
         curr_batch.insert(curr_batch.end(), cc_v_distances_component.begin(), cc_v_distances_component.end());
         if (curr_batch.size() > MIN_COMP_SIZE || comp_id == cc_v_distances_components.size()-1) {
-            std::future<void> future = thread_pool.push(find_insertions, contig_id, comp_id, curr_batch, header,
-                mateseqs, matequals, std::ref(flank_bam_pool));
-            futures.push_back(std::move(future));
-            batches.push_back(std::vector<cc_v_distance_t>());
+            pairs.batches.push_back(std::move(curr_batch));
+            pairs.batch_ids.push_back(comp_id);
+            curr_batch.clear();
         }
     }
-
+    return pairs;
 }
 
 bool assembly_output_order(const assembly_result_t& a, const assembly_result_t& b) {
@@ -1589,26 +1602,87 @@ int main(int argc, char* argv[]) try {
 
     bam_pool_t flank_bam_pool(config.threads, bam_fname, reference_fname);
     for (open_samFile_t* reader : flank_bam_pool.pool) hts_set_cache_size(reader->file, config.bam_reader_cache_size);
-    open_samFile_t prefetch_reader(bam_fname);
-    if (hts_get_format(prefetch_reader.file)->format == cram) {
-        std::unique_ptr<char, decltype(&free)> fai(fai_path(reference_fname.c_str()), &free);
-        if (hts_set_fai_filename(prefetch_reader.file, fai.get()) != 0) throw std::runtime_error("Failed to read reference " + reference_fname);
-    }
+    const auto split_read_junctions = load_split_read_junctions(workdir + "/intermediate_results/sr_dp.vcf.gz", contigs, stats.read_len, config.threads);
 
+    // The threads of spec_pool find the pairs of clusters of every contig, and evaluate them. Those of thread_pool only decide which pairs
+    // to evaluate next.
     ctpl::thread_pool spec_pool(config.threads);
     spec_thread_pool = &spec_pool;
     ctpl::thread_pool thread_pool(config.threads);
-    std::vector<std::future<void> > futures;
 
+    // Few long contigs are loaded at the same time, to limit the memory. The short ones keep the other threads busy.
+    struct contig_queue_t {
+        std::vector<int> contig_ids;
+        size_t next = 0;
+    };
+    const hts_pos_t MIN_LONG_CONTIG_LEN = 10000000;
+    contig_queue_t long_contigs, short_contigs;
     for (int contig_id = 0; contig_id < contig_map.size(); contig_id++) {
-        find_contig_insertions(contig_id, thread_pool, futures, flank_bam_pool, &prefetch_reader);
+        bool is_long = contigs.get_len(contig_map.get_name(contig_id)) >= MIN_LONG_CONTIG_LEN;
+        (is_long ? long_contigs : short_contigs).contig_ids.push_back(contig_id);
+    }
+    // Start from the longest, so that no long contig is left alone at the end.
+    std::stable_sort(long_contigs.contig_ids.begin(), long_contigs.contig_ids.end(), [](int id1, int id2) {
+        return contigs.get_len(contig_map.get_name(id1)) > contigs.get_len(contig_map.get_name(id2));
+    });
+
+    std::mutex progress_mtx;
+    std::condition_variable progress_cv;
+    int n_loaded_contigs = 0;
+    std::exception_ptr error;
+    auto save_error = [&]() {
+        std::lock_guard<std::mutex> lock(progress_mtx);
+        if (!error) error = std::current_exception();
+    };
+    std::function<void(contig_queue_t&)> load_next_contig = [&](contig_queue_t& queue) {
+        int contig_id;
+        {
+            std::lock_guard<std::mutex> lock(progress_mtx);
+            if (error || queue.next == queue.contig_ids.size()) return;
+            contig_id = queue.contig_ids[queue.next++];
+            n_loaded_contigs++;
+        }
+        spec_pool.push([&, contig_id](int id) {
+            // Called when the pairs are found, and after every batch. The last call releases the contig.
+            auto pairs = std::make_shared<contig_pairs_t>();
+            auto n_pending = std::make_shared<std::atomic<int>>(1);
+            auto release = [&, pairs, n_pending]() {
+                if (--*n_pending > 0) return;
+                load_next_contig(queue);
+                std::lock_guard<std::mutex> lock(progress_mtx);
+                n_loaded_contigs--;
+                progress_cv.notify_one();
+            };
+            try {
+                *pairs = find_contig_pairs(contig_id, split_read_junctions, flank_bam_pool.get_bam_reader(id), bam_fname);
+                for (size_t i = 0; i < pairs->batches.size(); i++) {
+                    ++*n_pending;
+                    thread_pool.push([&, pairs, release, i](int id) {
+                        try {
+                            find_insertions(id, pairs->contig_id, pairs->batch_ids[i], pairs->batches[i], pairs->header.get(), pairs->mateseqs, pairs->matequals, flank_bam_pool);
+                        } catch (...) {
+                            save_error();
+                        }
+                        pairs->batches[i].clear();
+                        release();
+                    });
+                }
+            } catch (...) {
+                save_error();
+            }
+            release();
+        });
+    };
+    for (int i = 0; i < std::max(4, config.threads/4); i++) load_next_contig(long_contigs);
+    for (int i = 0; i < config.threads; i++) load_next_contig(short_contigs);
+    {
+        std::unique_lock<std::mutex> lock(progress_mtx);
+        progress_cv.wait(lock, [&]() { return n_loaded_contigs == 0; });
     }
     thread_pool.stop(true);
-    for (int i = 0; i < futures.size(); i++) {
-        futures[i].get();
-    }
-    spec_thread_pool->stop(true);
+    spec_pool.stop(true);
     spec_thread_pool = nullptr;
+    if (error) std::rethrow_exception(error);
 
 	bcf1_t* bcf_entry = bcf_init();
 
@@ -1631,6 +1705,10 @@ int main(int argc, char* argv[]) try {
 	}
 
     bcf_close(out_vcf_file);
+    assembly_failed_no_seq.close();
+    assembly_failed_cycle_writer.close();
+    assembly_failed_too_many_reads_writer.close();
+    exit_without_cleanup();
 } catch (const std::exception& error) {
     std::cerr << error.what() << std::endl;
     return EXIT_FAILURE;
