@@ -306,6 +306,7 @@ region_score_t compute_score_supp(region_t& region, char* contig_seq, std::share
     }
     if (max_end-min_start > stats.max_is) { // all the mappings need to be within a config.max_is bp window
     	std::string clip_seq = r_cluster->clip_consensus ? r_cluster->clip_consensus->clip_sequence() : "";
+    	if (do_rc) rc(clip_seq);
     	char clip_dir = do_rc ? 'R' : 'L'; // R means that the clip determines the right-most boundary of the inserted region/sequence, L the left-most
     	remap_to_maxis_window(ro_remap_side.read_remap_infos, rc_remap_info, region_ptr, strict_region_start, strict_region_end,
     			r_mates, clip_seq, clip_dir, stats.max_is, config.min_clip_len, aligner, filter);
@@ -322,6 +323,7 @@ region_score_t compute_score_supp(region_t& region, char* contig_seq, std::share
     }
     if (max_end-min_start > stats.max_is) { // all the mappings need to be within a config.max_is bp window
     	std::string clip_seq = l_cluster->clip_consensus ? l_cluster->clip_consensus->clip_sequence() : "";
+    	if (do_rc) rc(clip_seq);
     	char clip_dir = do_rc ? 'L' : 'R';
     	remap_to_maxis_window(lo_remap_side.read_remap_infos, lc_remap_info, region_ptr, strict_region_start, strict_region_end,
     			l_mates, clip_seq, clip_dir, stats.max_is, config.min_clip_len, aligner, filter);
