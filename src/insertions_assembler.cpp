@@ -245,6 +245,60 @@ bool has_assembly_anchors(const std::shared_ptr<sv_t>& ins) {
     return true;
 }
 
+// Only a rejected overlapping pair can nominate a replacement. The next
+// contig must supply a complementary junction, without forcing either end
+// off the reference. Keep the original cluster ownership unchanged.
+std::shared_ptr<sv_t> complementary_insertion(std::string& name, const std::vector<std::string>& paths,
+        const std::shared_ptr<insertion_cluster_t>& rc, const std::shared_ptr<insertion_cluster_t>& lc,
+        std::unordered_map<std::string, std::string>& mateseqs, std::unordered_map<std::string, std::string>& matequals,
+        StripedSmithWaterman::Aligner& aligner, stats_t& stats) {
+    if (paths.size() < 3 || rc->clip_only || lc->clip_only || rc->clip_mate || lc->clip_mate ||
+        (!rc->clip_consensus && !lc->clip_consensus)) return nullptr;
+    char* ref = contigs.get_seq(name);
+    int length = contigs.get_len(name);
+    StripedSmithWaterman::Filter filter;
+    for (int k = 0; k < 2; ++k) {
+        const auto& a = paths[k];
+        const auto& b = paths[2];
+        int extend = 2*(a.size()+b.size());
+        int lo = std::max(0, int(std::min(rc->end, lc->start))-extend);
+        int hi = std::min(length-1, int(std::max(rc->end, lc->start))+extend);
+        if (lo >= hi || hi-lo > 100000) continue;
+        StripedSmithWaterman::Alignment first, third;
+        if (!aligner.Align(a.c_str(), ref+lo, hi-lo, filter, &first, 0) ||
+            !aligner.Align(b.c_str(), ref+lo, hi-lo, filter, &third, 0)) continue;
+        auto faces_right = [&](StripedSmithWaterman::Alignment& aln) {
+            return is_right_clipped(aln, config.min_clip_len) && !is_left_clipped(aln, config.min_clip_len);
+        };
+        auto faces_left = [&](StripedSmithWaterman::Alignment& aln) {
+            return is_left_clipped(aln, config.min_clip_len) && !is_right_clipped(aln, config.min_clip_len);
+        };
+        bool forward = faces_right(first) && faces_left(third);
+        if (!forward && !(faces_right(third) && faces_left(first))) continue;
+        const auto& left = forward ? a : b;
+        const auto& right = forward ? b : a;
+        int left_cut = lo + (forward ? first : third).ref_end + 1;
+        int right_cut = lo + (forward ? third : first).ref_begin;
+        // Microhomology permits several cuts. Require independent clip
+        // evidence within the interval supported by both placements.
+        auto supported = [&](const std::shared_ptr<consensus_t>& clip) {
+            return clip && right_cut <= clip->breakpoint && clip->breakpoint <= left_cut;
+        };
+        if (!supported(rc->clip_consensus) && !supported(lc->clip_consensus)) continue;
+        std::string junction = left + "-" + right;
+        auto svs = detect_svs_from_junction(name, ref, junction, std::string(junction.size(), 'I'),
+            lo, hi, lo, hi, aligner, 0, 0, stats, config, junction_remap_mode_t::assembly);
+        if (svs.empty()) continue;
+        auto ins = svs.front();
+        if (ins->svtype() != "INS" || !ins->incomplete_ins_seq() || ins->svsize() < config.min_assembled_ins_size ||
+            ins->start != ins->end || ins->start+1 < right_cut || ins->start+1 > left_cut || !has_assembly_anchors(ins) ||
+            copies_opposite_reference_flank(*ins, left, right, ref, length)) continue;
+        auto result = finalize_de_novo_insertion_from_junction(ins, junction, rc, lc, mateseqs, matequals, config);
+        if (result) return result;
+    }
+    return nullptr;
+}
+
 // Insertions from assembled contigs that the primary does not use: a second allele, or the only complete allele.
 // A contig is tried as assembled and after read correction. Its insertion is kept when both reference anchors are at least
 // 50 bp, the reads of the assembly confirm its junction (confirm_complete_junction),
@@ -393,6 +447,12 @@ bool find_insertion_from_cluster_pair(std::shared_ptr<insertion_cluster_t> r_clu
     std::string primary_junction_seq;
     std::vector<std::string> selected_contigs;
     std::vector<assembly_read_t> assembly_reads;
+    bool rejected_overlap = false;
+    auto try_complementary_insertion = [&]() {
+        if (!rejected_overlap || !extra.empty() || !found.empty()) return;
+        auto ins = complementary_insertion(contig_name, selected_contigs, r_cluster, l_cluster, mateseqs, matequals, aligner_to_base, stats);
+        if (ins) extra.push_back(ins);
+    };
     auto add_alternatives = [&](const std::string& primary_junction, const std::vector<hts_pair_pos_t>* intervals, std::vector<std::shared_ptr<sv_t>>& out) {
         std::vector<insertion_fragment_evidence_t> fragments = collect_insertion_read_evidence(r_cluster, l_cluster, mateseqs, matequals);
         std::vector<reconstructed_insertion_junction_t> alternatives = reconstruct_polished_insertion_junctions(primary_junction, fragments, aligner, intervals ? *intervals : std::vector<hts_pair_pos_t>{});
@@ -415,7 +475,7 @@ bool find_insertion_from_cluster_pair(std::shared_ptr<insertion_cluster_t> r_clu
     // both anchors at least 50 bp long and a read spanning every inserted position.
     if (regions.empty() || clip_only_pair) {
 		std::shared_ptr<sv_t> ins = detect_de_novo_insertion(contig_name, contigs, r_cluster, l_cluster, mateseqs, matequals, failed_no_seq, failed_cycle, failed_too_many_reads,
-				aligner_to_base, harsh_aligner, config, stats, hp_tail_quality_model, flank_bam, primary_junction_seq, selected_contigs, assembly_reads);
+				aligner_to_base, harsh_aligner, config, stats, hp_tail_quality_model, flank_bam, primary_junction_seq, selected_contigs, assembly_reads, &rejected_overlap);
 		ins = confirmed_de_novo_insertion(contig_name, ins, primary_junction_seq, selected_contigs, assembly_reads, r_cluster, l_cluster, mateseqs, matequals, aligner_to_base, stats);
 		if (clip_only_pair && (ins == NULL || ins->incomplete_ins_seq() || !has_assembly_anchors(ins) ||
 				!confirm_complete_junction(primary_junction_seq, ins, assembly_reads).spanned())) {
@@ -429,6 +489,7 @@ bool find_insertion_from_cluster_pair(std::shared_ptr<insertion_cluster_t> r_clu
             add_alternatives(primary_junction_seq, nullptr, found);
             return true;
 		}
+        try_complementary_insertion();
 		return false;
     }
 
@@ -462,7 +523,7 @@ bool find_insertion_from_cluster_pair(std::shared_ptr<insertion_cluster_t> r_clu
 	bool rga_route = rc_accepted_reads > 0 && lc_accepted_reads > 0 && double(rc_accepted_reads+lc_accepted_reads)/tot_reads >= 0.5;
 	if (!rga_route) {
 		std::shared_ptr<sv_t> ins = detect_de_novo_insertion(contig_name, contigs, r_cluster, l_cluster, mateseqs, matequals, failed_no_seq, failed_cycle, failed_too_many_reads,
-				aligner_to_base, harsh_aligner, config, stats, hp_tail_quality_model, flank_bam, primary_junction_seq, selected_contigs, assembly_reads);
+				aligner_to_base, harsh_aligner, config, stats, hp_tail_quality_model, flank_bam, primary_junction_seq, selected_contigs, assembly_reads, &rejected_overlap);
 		ins = confirmed_de_novo_insertion(contig_name, ins, primary_junction_seq, selected_contigs, assembly_reads, r_cluster, l_cluster, mateseqs, matequals, aligner_to_base, stats);
 		add_de_novo_contig_insertions(contig_name, primary_junction_seq, ins != NULL && !ins->incomplete_ins_seq(), selected_contigs, assembly_reads, r_cluster, l_cluster, mateseqs, matequals, aligner, aligner_to_base, stats, extra);
 
@@ -532,6 +593,7 @@ bool find_insertion_from_cluster_pair(std::shared_ptr<insertion_cluster_t> r_clu
         add_de_novo_contig_insertions(contig_name, rga_complete ? corrected_consensus_sequence : std::string(), rga_complete, dn_contigs, dn_reads,
             r_cluster, l_cluster, mateseqs, matequals, aligner, aligner_to_base, stats, extra, true);
     }
+    if (!success) try_complementary_insertion();
     return success;
 }
 

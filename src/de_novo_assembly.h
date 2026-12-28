@@ -297,7 +297,186 @@ struct assembly_read_t {
 	std::vector<uint8_t> quals;
 };
 
-std::vector<std::string> assemble_sequences(std::string contig_name, std::shared_ptr<insertion_cluster_t> r_cluster, std::shared_ptr<insertion_cluster_t> l_cluster,
+namespace hsr_recruitment {
+
+struct candidate_t {
+	std::shared_ptr<bam1_t> read;
+	std::string seq;
+};
+
+bool candidate_order(const candidate_t& a, const candidate_t& b) {
+	if (a.read->core.pos != b.read->core.pos) return a.read->core.pos < b.read->core.pos;
+	int cmp = strcmp(bam_get_qname(a.read), bam_get_qname(b.read));
+	if (cmp != 0) return cmp < 0;
+	return a.read->core.flag < b.read->core.flag;
+}
+
+// Keep the last k bases in two bits each. Ambiguous bases interrupt the run.
+struct kmer_t {
+	uint64_t bits = 0;
+	int length = 0;
+
+	bool push(char base, int k) {
+		int b = base_to_index(base);
+		if (b < 0) {
+			length = 0;
+			return false;
+		}
+		bits = ((bits << 2) | b) & ((1ULL << (2*k))-1);
+		return ++length >= k;
+	}
+};
+
+const int K = 31, ANCHOR = 17;
+const uint64_t ANCHOR_MASK = (1ULL << (2*ANCHOR))-1;
+typedef std::unordered_map<uint64_t, unsigned> continuations_t;
+
+void index_graph(const std::vector<assembly_consensus_t>& graph, continuations_t& after, continuations_t& before) {
+	for (const assembly_consensus_t& read : graph) {
+		kmer_t window;
+		for (int i = 0; i < read.seq.size(); i++) {
+			if (!window.push(read.seq[i], ANCHOR+1)) continue;
+			int last = base_to_index(read.seq[i]), first = base_to_index(read.seq[i-ANCHOR]);
+			if (read.votes[i].quals[last] >= 20) after[window.bits >> 2] |= 1u << last;
+			if (read.votes[i-ANCHOR].quals[first] >= 20) before[window.bits & ANCHOR_MASK] |= 1u << first;
+		}
+	}
+}
+
+bool divergent(const continuations_t& observed, uint64_t anchor, const candidate_t& candidate, int pos) {
+	uint8_t qual = bam_get_qual(candidate.read)[pos];
+	if (qual == 255 || qual < 20) return false;
+	auto it = observed.find(anchor);
+	return it != observed.end() && !(it->second & (1u << base_to_index(candidate.seq[pos])));
+}
+
+std::vector<bool> supported_branches(const std::vector<candidate_t>& candidates, const std::vector<assembly_consensus_t>& graph, const char* ref, hts_pos_t beg, hts_pos_t end) {
+	continuations_t after, before;
+	index_graph(graph, after, before);
+	std::unordered_set<uint64_t> reference;
+	kmer_t window;
+	for (hts_pos_t i = beg; i < end; i++) {
+		if (window.push(ref[i], K)) reference.insert(window.bits);
+	}
+
+	// Count distinct fragments before identical sequences collapse to one vertex.
+	std::unordered_map<uint64_t, std::vector<int>> witnesses;
+	std::vector<bool> supported(candidates.size(), false);
+	for (int i = 0; i < candidates.size(); i++) {
+		const candidate_t& candidate = candidates[i];
+		kmer_t word;
+		for (int j = 0; j < candidate.seq.size(); j++) {
+			if (!word.push(candidate.seq[j], K) || reference.count(word.bits)) continue;
+			if (!divergent(after, word.bits >> (2*(K-ANCHOR)), candidate, j-K+1+ANCHOR) && !divergent(before, word.bits & ANCHOR_MASK, candidate, j-ANCHOR)) continue;
+			auto& reads = witnesses[word.bits];
+			if (reads.empty() || reads.back() != i) reads.push_back(i);
+		}
+	}
+	for (const auto& entry : witnesses) {
+		const auto& reads = entry.second;
+		for (int i : reads) {
+			if (strcmp(bam_get_qname(candidates[reads.front()].read), bam_get_qname(candidates[i].read)) == 0) continue;
+			for (int j : reads) supported[j] = true;
+			break;
+		}
+	}
+	return supported;
+}
+
+bool actual_mate(bam1_t* hsr, bam1_t* mate) {
+	const int number = BAM_FREAD1 | BAM_FREAD2;
+	int a = hsr->core.flag & number, b = mate->core.flag & number;
+	return is_primary(mate) && !(mate->core.flag & (BAM_FDUP | BAM_FQCFAIL)) && mate->core.l_qseq > 0 &&
+		((a == BAM_FREAD1 && b == BAM_FREAD2) || (a == BAM_FREAD2 && b == BAM_FREAD1)) &&
+		hsr->core.mtid == mate->core.tid && hsr->core.mpos == mate->core.pos &&
+		hsr->core.tid == mate->core.mtid && hsr->core.pos == mate->core.mpos &&
+		strcmp(bam_get_qname(hsr), bam_get_qname(mate)) == 0;
+}
+
+struct recruit_t {
+	assembly_consensus_t contig;
+	path_permission_t permissions;
+	int group;
+};
+
+recruit_t make_recruit(bam1_t* read, const std::string& oriented_seq, std::vector<uint8_t>& quals, bool reverse, int min_clip_len) {
+	bool left = is_left_clipped(read, min_clip_len), right = is_right_clipped(read, min_clip_len);
+	if (reverse) {
+		std::reverse(quals.begin(), quals.end());
+		std::swap(left, right);
+	}
+	return {make_read_contig(oriented_seq, quals.data()), {!left, !right}, left == right ? 2 : (right ? 1 : 3)};
+}
+
+typedef std::map<std::pair<int, hts_pos_t>, std::vector<bam1_t*>> mate_queries_t;
+
+void fetch_mates(open_samFile_t* bam, const mate_queries_t& queries, std::unordered_set<std::string>& seen, std::vector<recruit_t>& recruits, int limit, const config_t& config, const hp_tail_quality_model_t& model, hp_tail_quality_table_t& cache) {
+	size_t hsr_count = recruits.size();
+	std::unique_ptr<bam1_t, decltype(&bam_destroy1)> record(bam_init1(), bam_destroy1);
+	bam1_t* mate = record.get();
+	for (auto next = queries.begin(); next != queries.end();) {
+		int tid = next->first.first;
+		hts_pos_t beg = next->first.second, end = beg+1;
+		while (++next != queries.end() && next->first.first == tid && next->first.second-end <= 1000) end = next->first.second+1;
+		std::unique_ptr<hts_itr_t, decltype(&hts_itr_destroy)> iter(sam_itr_queryi(bam->idx, tid, beg, end), hts_itr_destroy);
+		while (iter && sam_itr_next(bam->file, iter.get(), mate) >= 0) {
+			auto it = queries.find({tid, mate->core.pos});
+			if (it == queries.end() || mate->core.pos < beg) continue;
+			for (bam1_t* hsr : it->second) {
+				if (!actual_mate(hsr, mate) || has_sequencing_3prime_poly_g_clip(mate)) continue;
+				std::string seq = get_sequence(mate), reverse = seq;
+				rc(reverse);
+				if (seq.find('N') != std::string::npos || seen.count(reverse) || !seen.insert(seq).second) continue;
+				if (recruits.size()+1 >= limit) {
+					recruits.resize(hsr_count);
+					return;
+				}
+				auto quals = recalibrate_clip_read_qualities(mate, config, model, cache, &seq);
+				bool flip = bam_is_rev(hsr) == bam_is_rev(mate);
+				recruits.push_back(make_recruit(mate, flip ? reverse : seq, quals, flip, config.min_clip_len));
+				break;
+			}
+		}
+	}
+}
+
+void recruit_reads(std::vector<candidate_t>& candidates, const char* ref, hts_pos_t beg, hts_pos_t end, int max_depth, int limit, open_samFile_t* bam, const config_t& config, const hp_tail_quality_model_t& model, hp_tail_quality_table_t& cache,
+		std::vector<assembly_consensus_t>& graph, std::vector<path_permission_t>& permissions, std::vector<int>& order) {
+	if (candidates.size() < 2) return;
+	std::stable_sort(candidates.begin(), candidates.end(), candidate_order);
+	auto supported = supported_branches(candidates, graph, ref, beg, end);
+	std::unordered_set<std::string> seen;
+	for (const auto& read : graph) {
+		seen.insert(read.seq);
+		std::string reverse = read.seq;
+		rc(reverse);
+		seen.insert(reverse);
+	}
+	mate_queries_t queries;
+	std::vector<recruit_t> recruits;
+	for (int i = 0; i < candidates.size(); i++) {
+		candidate_t& candidate = candidates[i];
+		if (!supported[i] || !seen.insert(candidate.seq).second) continue;
+		bam1_t* read = candidate.read.get();
+		auto quals = recalibrate_clip_read_qualities(read, config, model, cache, &candidate.seq);
+		recruits.push_back(make_recruit(read, candidate.seq, quals, false, config.min_clip_len));
+		if (recruits.size() > max_depth || graph.size()+recruits.size() >= limit) return;
+		if (read->core.mtid >= 0 && read->core.mpos >= 0) queries[{read->core.mtid, read->core.mpos}].push_back(read);
+	}
+	if (recruits.size() < 2) return;
+	fetch_mates(bam, queries, seen, recruits, limit-graph.size(), config, model, cache);
+	for (auto& recruit : recruits) {
+		auto pos = std::upper_bound(order.begin(), order.end(), recruit.group);
+		int index = pos-order.begin();
+		graph.insert(graph.begin()+index, std::move(recruit.contig));
+		permissions.insert(permissions.begin()+index, recruit.permissions);
+		order.insert(pos, recruit.group);
+	}
+}
+
+}
+
+std::vector<std::string> assemble_sequences(std::string contig_name, const char* contig_seq, hts_pos_t contig_len, std::shared_ptr<insertion_cluster_t> r_cluster, std::shared_ptr<insertion_cluster_t> l_cluster,
 		std::unordered_map<std::string, std::string>& mateseqs, std::unordered_map<std::string, std::string>& matequals, config_t& config, stats_t& stats, const hp_tail_quality_model_t& hp_tail_quality_model, open_samFile_t* flank_bam, std::vector<assembly_read_t>& assembly_reads) {
 	assembly_reads.clear();
 
@@ -411,6 +590,7 @@ std::vector<std::string> assemble_sequences(std::string contig_name, std::shared
 	}
 	if (std::any_of(correction_inputs.begin(), correction_inputs.end(), [](const read_correction::correction_input_t& input) { return input.target; })) {
 		std::size_t graph_input_count = correction_inputs.size();
+		std::vector<hsr_recruitment::candidate_t> candidates;
 		std::unordered_set<std::string> graph_sequences;
 		for (const read_correction::correction_input_t& input : correction_inputs) graph_sequences.insert(input.seq);
 		hts_pos_t beg = std::max(hts_pos_t(0), std::min(r_cluster->start, l_cluster->start)), end = std::max(r_cluster->end, l_cluster->end);
@@ -426,9 +606,13 @@ std::vector<std::string> assemble_sequences(std::string contig_name, std::shared
 				std::string reverse_seq = seq;
 				rc(reverse_seq);
 				if (graph_sequences.count(reverse_seq)) continue;
+				if (!(flank_read->core.flag & BAM_FDUP) && seq.size() >= hsr_recruitment::K && seq.find('N') == std::string::npos && bam_aux_get(flank_read, "NM") && is_hidden_split_read(flank_read, config) && !has_sequencing_3prime_poly_g_clip(flank_read)) {
+					candidates.push_back({std::shared_ptr<bam1_t>(bam_dup1(flank_read), bam_destroy1), seq});
+				}
 				correction_inputs.push_back({std::move(seq), get_qual(flank_read), false});
 				if (++kept_flank > max_flank) {
 					correction_inputs.resize(graph_input_count);
+					candidates.clear();
 					break;
 				}
 			}
@@ -443,6 +627,7 @@ std::vector<std::string> assemble_sequences(std::string contig_name, std::shared
 			read_contigs[flip.input].votes[flip.pos] = base_votes_t();
 			read_contigs[flip.input].votes[flip.pos].add(flip.new_base, qual);
 		}
+		hsr_recruitment::recruit_reads(candidates, contig_seq, std::max<hts_pos_t>(0, beg-stats.read_len), std::min(contig_len, end+stats.read_len), stats.get_max_depth(contig_name), TOO_MANY_READS, flank_bam, config, hp_tail_quality_model, quality_cache, read_contigs, path_permissions, order);
 	}
 	for (const assembly_consensus_t& read : read_contigs) {
 		assembly_read_t assembly_read{read.seq, std::vector<uint8_t>(read.seq.length(), 0)};
@@ -501,6 +686,41 @@ bool copies_opposite_reference_flank(const sv_t& sv, const std::string& left, co
 	size_t cut = sv.start+1;
 	if (L.length() <= y_len && L.length() <= ref_len-cut && right.compare(R.length(), L.length(), L) == 0 && L.compare(0, L.length(), ref+cut, L.length()) == 0) return true;
 	return R.length() <= x_len && R.length() <= cut && left.compare(x_len-R.length(), R.length(), R) == 0 && R.compare(0, R.length(), ref+cut-R.length(), R.length()) == 0;
+}
+
+// A gapped split forces the first contig to stop early. Check each contig on
+// its own and require a direct overlap before concluding that the two
+// apparent insertion ends can be explained by one continuous sequence.
+bool continuous_assembly_overlap(const sv_t& sv, const std::string& left, const std::string& right,
+        const char* ref, int ref_len, StripedSmithWaterman::Aligner& aligner) {
+    // expand_aux_haplotypes emits each auxiliary indel as its own candidate.
+    // Rejecting this parent here would lose those candidates before expansion.
+    if (!sv.aux_indels.empty()) return false;
+    size_t sep = sv.ins_seq.find('-');
+    if (sv.start != sv.end || !sep || sep == std::string::npos || sep+1 >= sv.ins_seq.size() || ref_len <= 0) return false;
+    size_t right_tip = sv.ins_seq.size()-sep-1;
+    if (sep >= left.size() || right_tip >= right.size() ||
+        left.compare(left.size()-sep, sep, sv.ins_seq, 0, sep) != 0 ||
+        right.compare(0, right_tip, sv.ins_seq, sep+1, right_tip) != 0) return false;
+
+    StripedSmithWaterman::Filter filter(false, false, 0, 0);
+    filter.report_prefix_scores = true;
+    auto reaches_end = [&](const std::string& seq, const char* reference) {
+        StripedSmithWaterman::Alignment aln;
+        if (!aligner.Align(seq.c_str(), reference, ref_len, filter, &aln, 0)) return false;
+        const auto& scores = aln.prefix_scores;
+        return scores.size() == seq.size() && scores.size() > 1 && scores.back() > *std::max_element(scores.begin(), scores.end()-1);
+    };
+    if (!reaches_end(left, ref)) return false;
+    std::string reversed_ref(ref, ref_len);
+    std::reverse(reversed_ref.begin(), reversed_ref.end());
+    if (!reaches_end(std::string(right.rbegin(), right.rend()), reversed_ref.c_str())) return false;
+
+    StripedSmithWaterman::Alignment overlap;
+    StripedSmithWaterman::Filter full;
+    if (!aligner.Align(left.c_str(), right.c_str(), right.size(), full, &overlap, 0)) return false;
+    return overlap.query_end == int(left.size())-1 && overlap.ref_begin == 0 &&
+           overlap.query_begin >= 0 && overlap.query_begin <= int(left.size()-sep) && overlap.ref_end+1 >= int(right_tip);
 }
 
 std::shared_ptr<sv_t> finalize_de_novo_insertion_from_junction(std::shared_ptr<sv_t> chosen_ins, const std::string& full_assembled_seq,
@@ -621,11 +841,14 @@ std::shared_ptr<sv_t> detect_de_novo_insertion(std::string& contig_name, chr_seq
 		std::unordered_map<std::string, std::string>& mateseqs, std::unordered_map<std::string, std::string>& matequals,
 		std::ostream& assembly_failed_no_seq, std::ostream& assembly_failed_cycle_writer, std::ostream& assembly_failed_too_many_reads_writer,
 		StripedSmithWaterman::Aligner& aligner_to_base, StripedSmithWaterman::Aligner& harsh_aligner,
-		config_t& config, stats_t& stats, const hp_tail_quality_model_t& hp_tail_quality_model, open_samFile_t* flank_bam, std::string& junction_seq, std::vector<std::string>& selected_contigs, std::vector<assembly_read_t>& assembly_reads) {
+		config_t& config, stats_t& stats, const hp_tail_quality_model_t& hp_tail_quality_model, open_samFile_t* flank_bam, std::string& junction_seq, std::vector<std::string>& selected_contigs, std::vector<assembly_read_t>& assembly_reads, bool* rejected_overlap = nullptr) {
+    if (rejected_overlap) *rejected_overlap = false;
 
 	junction_seq.clear(); // Set only when the selected insertion passes the support checks.
 	selected_contigs.clear();
-	std::vector<std::string> assembled_sequences = assemble_sequences(contig_name, r_cluster, l_cluster, mateseqs, matequals, config, stats, hp_tail_quality_model, flank_bam, assembly_reads);
+	char* contig_seq = contigs.get_seq(contig_name);
+	int contig_len = contigs.get_len(contig_name);
+	std::vector<std::string> assembled_sequences = assemble_sequences(contig_name, contig_seq, contig_len, r_cluster, l_cluster, mateseqs, matequals, config, stats, hp_tail_quality_model, flank_bam, assembly_reads);
 
 	std::string ins_full_id = "NO_ID";
 	if (assembled_sequences.empty()) {
@@ -651,9 +874,6 @@ std::shared_ptr<sv_t> detect_de_novo_insertion(std::string& contig_name, chr_seq
 	selected_contigs = assembled_sequences;
 
 	// remap assembled sequences to find breakpoints
-	char* contig_seq = contigs.get_seq(contig_name);
-	int contig_len = contigs.get_len(contig_name);
-
 	std::string assembled_sequence = assembled_sequences[0];
 
 	// divide the assembled sequence into two and remap them
@@ -717,8 +937,15 @@ std::shared_ptr<sv_t> detect_de_novo_insertion(std::string& contig_name, chr_seq
 			remap_region_start, remap_region_end, remap_region_start, remap_region_end, aligner_to_base, 0, 0, stats, config, junction_remap_mode_t::assembly);
 		bool sv1_is_ins = !svs1.empty() && svs1[0]->svtype() == "INS" && svs1[0]->svsize() >= config.min_assembled_ins_size;
 		bool sv2_is_ins = !svs2.empty() && svs2[0]->svtype() == "INS" && svs2[0]->svsize() >= config.min_assembled_ins_size;
-		if (sv1_is_ins && copies_opposite_reference_flank(*svs1[0], assembled_sequence, assembled_sequences[1], contig_seq, contig_len)) sv1_is_ins = false;
-		if (sv2_is_ins && copies_opposite_reference_flank(*svs2[0], assembled_sequences[1], assembled_sequence, contig_seq, contig_len)) sv2_is_ins = false;
+        auto reject_overlap = [&](const sv_t& sv, const std::string& left, const std::string& right) {
+            bool copied = copies_opposite_reference_flank(sv, left, right, contig_seq, contig_len);
+            if (!copied && !continuous_assembly_overlap(sv, left, right, contig_seq+remap_region_start,
+                    remap_region_end-remap_region_start, aligner_to_base)) return false;
+            if (rejected_overlap) *rejected_overlap = true;
+            return true;
+        };
+        if (sv1_is_ins && reject_overlap(*svs1[0], assembled_sequence, assembled_sequences[1])) sv1_is_ins = false;
+        if (sv2_is_ins && reject_overlap(*svs2[0], assembled_sequences[1], assembled_sequence)) sv2_is_ins = false;
 		if (sv1_is_ins && !sv2_is_ins) {
 			chosen_ins = svs1[0];
 		} else if (!sv1_is_ins && sv2_is_ins) {
