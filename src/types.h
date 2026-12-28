@@ -232,6 +232,7 @@ struct sv_t {
     double hp_alt_count_factor = NAN, hp_ref_count_factor = NAN; // NaN means no correction.
     double hp_run_s = NAN;
     double hp_run_s_norm = NAN;
+    std::array<float, 3> hp_dosage_features = {{NAN, NAN, NAN}};
     hts_pos_t hp_ref_beg = HTS_POS_MIN, hp_ref_end = HTS_POS_MIN;
     int ref1_hp_len = -1, ref2_hp_len = -1;
     int alt1_hp_len = -1, alt2_hp_len = -1;

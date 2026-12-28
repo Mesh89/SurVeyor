@@ -14,10 +14,12 @@
 #include <memory>
 #include <map>
 #include <mutex>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -73,6 +75,74 @@ struct hp_candidate_chunk_t {
     std::string contig_name;
     std::vector<hp_run_t> hp_runs;
 };
+
+std::vector<std::vector<hts_pos_t>> sample_hp_calibration_runs(contig_map_t& contig_map, chr_seqs_map_t& chr_seqs, const config_t& config) {
+    const size_t capacity = 1200;
+    std::mt19937_64 rng(271828);
+    std::vector<std::pair<size_t,hts_pos_t>> reservoirs[4][31];
+    size_t seen[4][31] = {};
+    for (size_t id = 0; id < contig_map.size(); id++) {
+        std::string name = contig_map.get_name(id);
+        if (config.haploid_contigs.count(name)) continue;
+        char* seq = chr_seqs.get_seq(name);
+        hts_pos_t len = chr_seqs.get_len(name);
+        for (hts_pos_t beg = 0; beg < len; beg += CHUNK_SIZE) {
+            for (const auto& run : find_hp_runs(seq, len, beg, std::min(len, beg + CHUNK_SIZE))) {
+                hts_pos_t hp_len = run.end - run.beg;
+                if (hp_len > 30) continue;
+                int base = base_to_index(run.base);
+                auto& reservoir = reservoirs[base][hp_len];
+                size_t n = ++seen[base][hp_len];
+                if (n <= capacity) reservoir.emplace_back(id, run.beg);
+                else {
+                    size_t slot = std::uniform_int_distribution<size_t>(0, n - 1)(rng);
+                    if (slot < capacity) reservoir[slot] = {id, run.beg};
+                }
+            }
+        }
+    }
+    std::vector<std::vector<hts_pos_t>> starts(contig_map.size());
+    for (const auto& by_len : reservoirs) {
+        for (const auto& reservoir : by_len) {
+            for (const auto& locus : reservoir) starts[locus.first].push_back(locus.second);
+        }
+    }
+    for (auto& contig : starts) std::sort(contig.begin(), contig.end());
+    return starts;
+}
+
+struct hp_calibration_pair_t {
+    int count[2] = {};
+    int hp_len[2];
+};
+using hp_calibration_pairs_t = std::map<std::tuple<std::string,std::string,hts_pos_t,hts_pos_t>, hp_calibration_pair_t>;
+
+// Match measure_hp_run_length_histogram's reciprocal mate key and defer duplicate checks until the scan ends.
+void record_hp_calibration_mate(hp_calibration_pairs_t& pairs, bam1_t* read, int hp_len) {
+    const bam1_core_t& core = read->core;
+    if (!(core.flag & BAM_FPAIRED) || !is_samechr(read) || core.mpos < 0) return;
+    bool first = core.flag & BAM_FREAD1, second = core.flag & BAM_FREAD2;
+    if (first == second) return;
+    const char* qname = bam_get_qname(read);
+    if (!*qname || std::strcmp(qname, "*") == 0) return;
+    const uint8_t* rg = bam_aux_get(read, "RG");
+    if (!rg && errno != ENOENT) return;
+    if (rg && (*rg != 'Z' || !rg[1])) return;
+
+    auto& pair = pairs[{qname, rg ? bam_aux2Z(rg) : "", first ? core.pos : core.mpos, first ? core.mpos : core.pos}];
+    int mate = first ? 0 : 1;
+    pair.count[mate]++;
+    pair.hp_len[mate] = hp_len;
+}
+
+template<typename T>
+void write_hp_calibration_counts(std::ostream& out, const std::map<int,T>& counts) {
+    if (counts.empty()) out << '.';
+    for (auto it = counts.begin(); it != counts.end(); ++it) {
+        if (it != counts.begin()) out << ',';
+        out << it->first << ':' << it->second;
+    }
+}
 
 std::string workdir;
 std::vector<mate_map_t> mateseqs_w_mapq;
@@ -154,6 +224,7 @@ struct hp_read_mismatch_rate_t {
 };
 
 struct hp_chunk_result_t {
+    std::string calibration_rows;
     std::vector<std::shared_ptr<sv_t>> hp_indels;
     std::vector<std::vector<hp_read_mismatch_rate_t>> hp_indel_3p_mismatch_rates;
     hp_mismatch_rates_by_len_and_base_t threshold_estimation_rates_by_hp_len_and_base;
@@ -703,7 +774,7 @@ std::vector<hp_run_t> retain_candidate_hp_runs(std::vector<hp_run_t>& hp_runs, i
 hp_chunk_result_t find_hp_indels_for_chunk(int id, size_t contig_id, std::string contig_name,
     char* contig_seq, hts_pos_t contig_len, hts_pos_t chunk_beg, hts_pos_t chunk_end,
     config_t* config, stats_t* stats, bam_pool_t* bam_pool,
-    StripedSmithWaterman::Aligner& aligner, const StripedSmithWaterman::Filter& filter, bool keep_candidate_runs) {
+    StripedSmithWaterman::Aligner& aligner, const StripedSmithWaterman::Filter& filter, bool keep_candidate_runs, const std::vector<hts_pos_t>& calibration_starts = {}) {
 
     hp_chunk_result_t result;
     hp_memory_cleanup_t cleanup;
@@ -720,6 +791,13 @@ hp_chunk_result_t find_hp_indels_for_chunk(int id, size_t contig_id, std::string
     for (const hp_run_t& hp_run : hp_runs) {
         hp_run_begs.push_back(hp_run.beg);
         hp_run_ends.push_back(hp_run.end);
+    }
+
+    std::map<size_t,hp_calibration_pairs_t> calibration_pairs;
+    auto start = std::lower_bound(calibration_starts.begin(), calibration_starts.end(), chunk_beg);
+    for (; start != calibration_starts.end() && *start < chunk_end; ++start) {
+        size_t idx = std::lower_bound(hp_run_begs.begin(), hp_run_begs.end(), *start) - hp_run_begs.begin();
+        calibration_pairs[idx];
     }
 
     open_samFile_t* alignment_file = bam_pool->get_bam_reader(id);
@@ -769,6 +847,8 @@ hp_chunk_result_t find_hp_indels_for_chunk(int id, size_t contig_id, std::string
                 hp_run.hp_len_counts[hp_read_info.hp_len]++;
                 hp_run.direct_usable_reads++;
                 hp_run.direct_hp_len_counts[hp_read_info.hp_len]++;
+                auto sample = calibration_pairs.find(hp_idx);
+                if (sample != calibration_pairs.end()) record_hp_calibration_mate(sample->second, read.get(), hp_read_info.hp_len);
                 if (hp_run.usable_reads > max_hp_reads_per_locus) {
                     hp_run.observations_by_hp_len.clear();
                     continue;
@@ -816,6 +896,25 @@ hp_chunk_result_t find_hp_indels_for_chunk(int id, size_t contig_id, std::string
         throw;
     }
     release_mates(contig_id);
+    std::ostringstream rows;
+    rows << std::setprecision(15);
+    for (const auto& sample : calibration_pairs) {
+        const hp_run_t& run = hp_runs[sample.first];
+        hp_run_measurement_t measurement;
+        measurement.raw_counts = run.direct_hp_len_counts;
+        for (const auto& entry : sample.second) {
+            const auto& pair = entry.second;
+            if (pair.count[0] != 1 || pair.count[1] != 1) continue;
+            measurement.paired_read_counts[pair.hp_len[0]]++;
+            measurement.paired_read_counts[pair.hp_len[1]]++;
+        }
+        rows << contig_name << '\t' << run.beg << '\t' << run.base << '\t' << run.end - run.beg << '\t';
+        write_hp_calibration_counts(rows, measurement.raw_counts);
+        rows << '\t';
+        write_hp_calibration_counts(rows, measurement.fragment_weighted_counts());
+        rows << '\n';
+    }
+    result.calibration_rows = rows.str();
     for (const hp_run_t& hp_run : hp_runs) {
         int n = hp_run.direct_usable_reads;
         if (n < 10) continue;
@@ -1081,17 +1180,21 @@ int main(int argc, char* argv[]) {
     long long stutter_tot[4][31] = {};
     long long stutter_cnt[4][31][7] = {};
     {
+        auto calibration_starts = sample_hp_calibration_runs(contig_map, chr_seqs, config);
+        std::ofstream calibration(workdir + "/hp_calibration.tsv");
+        calibration << "CHROM\tSTART\tBASE\tREF_LEN\tRAW_COUNTS\tFRAGMENT_COUNTS\n";
         ctpl::thread_pool thread_pool(config.threads);
         for (size_t contig_id = 0; contig_id < contig_map.size(); contig_id++) {
             std::string contig_name = contig_map.get_name(contig_id);
             hts_pos_t contig_len = chr_seqs.get_len(contig_name);
             for (hts_pos_t chunk_beg = 0; chunk_beg < contig_len; chunk_beg += CHUNK_SIZE) {
                 futures.push_back(thread_pool.push(find_hp_indels_for_chunk, contig_id, contig_name, chr_seqs.get_seq(contig_name), contig_len,
-                    chunk_beg, std::min(contig_len, chunk_beg + CHUNK_SIZE), &config, &stats, &bam_pool, std::ref(aligner), std::cref(filter), !thresholds_only));
+                    chunk_beg, std::min(contig_len, chunk_beg + CHUNK_SIZE), &config, &stats, &bam_pool, std::ref(aligner), std::cref(filter), !thresholds_only, std::cref(calibration_starts[contig_id])));
             }
         }
         for (std::future<hp_chunk_result_t>& future : futures) {
             hp_chunk_result_t chunk_result = future.get();
+            calibration << chunk_result.calibration_rows;
             if (!chunk_result.candidate_chunk.hp_runs.empty()) candidate_chunks.push_back(std::move(chunk_result.candidate_chunk));
             for (const auto& entry : chunk_result.threshold_estimation_rates_by_quality) {
                 threshold_estimation_rates_by_quality[entry.first].append(entry.second);
@@ -1116,6 +1219,8 @@ int main(int argc, char* argv[]) {
         }
         futures.clear();
         thread_pool.stop(true);
+        calibration.close();
+        if (!calibration) throw std::runtime_error("Unable to write " + workdir + "/hp_calibration.tsv.");
     }
     size_t hp_len_count = MIN_REF_HP_LEN + 1;
     for (const hp_mismatch_rates_by_len_t& rates_by_hp_len : threshold_estimation_rates_by_hp_len_and_base) hp_len_count = std::max(hp_len_count, rates_by_hp_len.size());

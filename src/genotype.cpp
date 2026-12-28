@@ -1,6 +1,7 @@
 #include "genotype.h"
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <deque>
 #ifdef __GLIBC__
@@ -46,6 +47,7 @@
 #include "consensus.h"
 #include "hp_mismatch_rate_thresholds.h"
 #include "hp_stutter.h"
+#include "hp_dosage.h"
 #include "aux_context_assignment.h"
 
 chr_seqs_map_t chr_seqs;
@@ -257,6 +259,7 @@ struct hp_stutter_run_t {
     hts_pair_pos_t range;
     std::vector<std::pair<sv_t*, int>> records; // Record and its original allele length.
     std::vector<int> allele_lengths;
+    const hp_dosage::stratum_t* dosage = nullptr;
 };
 
 bool genotype_when_reassigning_evidence(const sv_t* sv) {
@@ -272,6 +275,8 @@ void annotate_hp_stutter(open_samFile_t* bam_file, const std::string& contig_nam
         int R = run->range.end - run->range.beg;
         double n = 0;
         for (const auto& observation : h) n += observation.second;
+        hp_dosage::counts_t fragments = {};
+        if (run->dosage && n >= 10) fragments = hp_dosage::fragment_counts(R, measurement.fragment_weighted_counts());
         const std::vector<int>& G = run->allele_lengths;
         std::vector<int> T = candidate_true_lengths(h, G);
         std::vector<double> factors = hp_stutter_count_factors(profile, run->base, h, G, T);
@@ -281,6 +286,8 @@ void annotate_hp_stutter(open_samFile_t* bam_file, const std::string& contig_nam
             record.first->hp_run_s_norm = record.first->hp_run_s / std::max(hp_stutter_expected_run_score(profile, run->base, R, G, record.second, n), 1e-3);
             record.first->hp_alt_count_factor = factors[std::lower_bound(G.begin(), G.end(), record.second) - G.begin()];
             record.first->hp_ref_count_factor = ref_factor;
+            if (run->dosage && n >= 10 && record.second >= 1 && std::isfinite(record.first->hp_alt_count_factor))
+                record.first->hp_dosage_features = run->dosage->features(R, record.second - R, fragments);
         }
     }
 }
@@ -389,6 +396,18 @@ void update_oar_max_fields(bcf_hdr_t* out_hdr, bcf1_t* record, int bp_number, bo
         bcf_update_format_string(out_hdr, record, (tag_prefix + "VID").c_str(), &joined_vids_cstr, 1);
     }
     bcf_update_format_int32(out_hdr, record, (tag_prefix + "MAX").c_str(), &best_vid_count, 1);
+}
+
+void update_hp_dosage_format(bcf_hdr_t* out_hdr, sv_t* sv) {
+    const auto& features = sv->hp_dosage_features;
+    if (!std::isfinite(features[0]) || !std::isfinite(features[1]) || !std::isfinite(features[2])) {
+        bcf_update_format_string(out_hdr, sv->vcf_entry, "SVHPF", NULL, 0);
+        return;
+    }
+    char buffer[64];
+    std::snprintf(buffer, sizeof(buffer), "%.9g|%.9g|%.9g", features[0], features[1], features[2]);
+    const char* value = buffer;
+    bcf_update_format_string(out_hdr, sv->vcf_entry, "SVHPF", &value, 1);
 }
 
 void update_record(bcf_hdr_t* in_hdr, bcf_hdr_t* out_hdr, sv_t* sv, char* chr_seq, hts_pos_t chr_len, int sample_idx) {
@@ -1566,7 +1585,8 @@ int main(int argc, char* argv[]) {
     }
     std::unordered_map<std::string, std::shared_ptr<sv_t>>().swap(shared_aux_indels);
 
-    // Group HP-tagged records by contig and reference-run start.
+    // Fit once per genotype invocation, with identical inputs in both passes.
+    const hp_dosage::model_t dosage(workdir + "/hp_calibration.tsv", hp_stutter_profile);
     std::vector<std::map<hts_pos_t, hp_stutter_run_t>> hp_stutter_runs_by_contig(contig_map.size());
     for (int contig_id = 0; contig_id < contig_map.size(); contig_id++) {
         std::string contig_name = contig_map.get_name(contig_id);
@@ -1586,7 +1606,10 @@ int main(int argc, char* argv[]) {
             run.allele_lengths.push_back(R);
             run.allele_lengths.push_back(x);
         }
+        const bool eligible = !config.haploid_contigs.count(contig_name);
         for (auto& entry : hp_stutter_runs_by_contig[contig_id]) {
+            auto& run = entry.second;
+            if (eligible) run.dosage = dosage.lookup(run.base, run.range.end - run.range.beg);
             std::vector<int>& G = entry.second.allele_lengths;
             std::sort(G.begin(), G.end());
             G.erase(std::unique(G.begin(), G.end()), G.end());
@@ -1599,6 +1622,8 @@ int main(int argc, char* argv[]) {
     if (config.threads > 1 && hts_set_threads(out_vcf_file, std::min(config.threads, 32)) != 0) throw std::runtime_error("Failed to enable VCF compression threads for " + out_vcf_fname);
     bcf_hdr_t* out_vcf_header = bcf_subset_header(in_vcf_header, sample_name, imap);
     add_fmt_tags(out_vcf_header);
+    bcf_hdr_remove(out_vcf_header, BCF_HL_FMT, "SVHPF");
+    bcf_hdr_append(out_vcf_header, "##FORMAT=<ID=SVHPF,Number=1,Type=String,Description=\"Homopolymer dosage in the order HP_HOM_POSTERIOR|HP_HOM_LOGLIK_DIFF|HP_EFFECTIVE_DEPTH\">");
     if (bcf_hdr_write(out_vcf_file, out_vcf_header) != 0) {
         throw std::runtime_error("Failed to write the VCF header to " + out_vcf_fname);
     }
@@ -1654,15 +1679,30 @@ int main(int argc, char* argv[]) {
     for (int contig_id = 0; contig_id < contig_map.size(); contig_id++) {
 	    	std::string contig_name = contig_map.get_name(contig_id);
 
-        // Assign the run to the first eligible allele. All alleles still contribute to scoring.
+        // A run skipped entirely by reassignment has no DEL or INS worker.
+        // Measure those runs separately, without scheduling any GT updates.
+        std::vector<const hp_stutter_run_t*> unassigned_runs;
         std::unordered_map<const sv_t*, const hp_stutter_run_t*> hp_stutter_runs_by_owner;
         for (const auto& entry : hp_stutter_runs_by_contig[contig_id]) {
             const hp_stutter_run_t& run = entry.second;
+            bool assigned = false;
             for (const auto& record : run.records) {
                 if (reassign_evidence && !genotype_when_reassigning_evidence(record.first)) continue;
                 hp_stutter_runs_by_owner.emplace(record.first, &run);
+                assigned = true;
                 break;
             }
+            if (!assigned && run.dosage) unassigned_runs.push_back(&run);
+        }
+        for (size_t i = 0; i < unassigned_runs.size(); i += BLOCK_SIZE) {
+            const auto first = unassigned_runs.begin() + i;
+            const auto last = unassigned_runs.begin() + std::min(i + BLOCK_SIZE, unassigned_runs.size());
+            std::vector<const hp_stutter_run_t*> block(first, last);
+            char* seq = chr_seqs.get_seq(contig_name);
+            hts_pos_t len = chr_seqs.get_len(contig_name);
+            futures.push_back(thread_pool.push([contig_name, seq, len, block, &hp_stutter_profile](int id) {
+                annotate_hp_stutter(bam_pool->get_bam_reader(id), contig_name, seq, len, block, hp_stutter_profile, config, stats);
+            }));
         }
 
         std::vector<std::shared_ptr<sv_t>>& hps = hp_by_chr[contig_name];
@@ -1803,6 +1843,7 @@ int main(int argc, char* argv[]) {
             update_futures.push_back(thread_pool.push([&block, in_vcf_header, out_vcf_header, sample_idx, reassign_evidence](int) {
                 for (sv_t* sv : block.svs) {
                     if (!reassign_evidence || genotype_when_reassigning_evidence(sv)) update_record(in_vcf_header, out_vcf_header, sv, block.chr_seq, block.chr_len, sample_idx);
+                    update_hp_dosage_format(out_vcf_header, sv);
                 }
             }));
         }
