@@ -52,11 +52,18 @@ std::vector<std::mutex> mutex_per_chr;
 
 std::mutex mtx;
 
-void trim_sr_memory() {
+// Returns the free memory of the heap to the system. This visits the whole heap, which can take a second. Unless forced, it is skipped if
+// little time has passed since the last one, so that it can be called whenever some memory is freed.
+void trim_sr_memory(bool force = false) {
 #ifdef __GLIBC__
 	static std::mutex trim_mutex;
+	static std::chrono::steady_clock::time_point next_time;
 	std::unique_lock<std::mutex> lock(trim_mutex, std::try_to_lock);
-	if (lock.owns_lock()) malloc_trim(0);
+	std::chrono::steady_clock::time_point start_time = std::chrono::steady_clock::now();
+	if (!lock.owns_lock() || (!force && start_time < next_time)) return;
+	malloc_trim(0);
+	std::chrono::steady_clock::time_point end_time = std::chrono::steady_clock::now();
+	next_time = end_time + 50*(end_time-start_time);
 #endif
 }
 
@@ -893,7 +900,7 @@ int main(int argc, char* argv[]) {
 	ss_clusters_by_chr.clear();
 	rc_consensuses_by_chr.clear();
 	lc_consensuses_by_chr.clear();
-	trim_sr_memory();
+	trim_sr_memory(true);
 
 	elapsed_time = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::high_resolution_clock::now() - start_time).count();
 	std::cout << "Indels found in " << elapsed_time << " seconds" << std::endl;
