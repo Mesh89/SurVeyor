@@ -517,12 +517,12 @@ std::string cn_unresolved_label(sv_match_t& match) {
 	return single_copy ? "0" : "1";
 }
 
-void find_match(int id, int start_idx, int end_idx) {
+void find_match(size_t start_idx, size_t end_idx) {
 
 	StripedSmithWaterman::Aligner aligner(1, 4, 6, 1, false);
 	int query_dist = std::max({max_prec_dist, max_imprec_dist, max_repeat_dist});
 
-	for (int i = start_idx; i < end_idx; i++) {
+	for (size_t i = start_idx; i < end_idx; i++) {
 		std::shared_ptr<sv_t> bsv = benchmark_svs[i];
 
 		IntervalTree<std::shared_ptr<sv_t>>* called_svs_chr_type = nullptr;
@@ -852,9 +852,11 @@ int main(int argc, char* argv[]) {
 	}
 
     std::string benchmark_fname = parsed_args["benchmark_file"].as<std::string>();
-    benchmark_svs = read_sv_list(benchmark_fname.c_str());
+	int threads = parsed_args["threads"].as<int>();
+	vcf_workers_t workers(threads);
+    benchmark_svs = read_sv_list(benchmark_fname, workers);
     std::string called_fname = parsed_args["called_file"].as<std::string>();
-	std::vector<std::shared_ptr<sv_t>> called_svs = read_sv_list(called_fname.c_str());
+	std::vector<std::shared_ptr<sv_t>> called_svs = called_fname == benchmark_fname ? benchmark_svs : read_sv_list(called_fname, workers);
 	if (parsed_args.count("include-bed")) {
 		include_bed_t regions_by_chr = read_include_bed(parsed_args["include-bed"].as<std::string>());
 		filter_include_bed(benchmark_svs, regions_by_chr, "benchmark");
@@ -872,7 +874,6 @@ int main(int argc, char* argv[]) {
     bool report = parsed_args["report"].as<bool>();
 	bool exclusive = parsed_args["exclusive"].as<bool>();
 	bool all_matches = parsed_args["all-matches"].as<bool>();
-	int threads = parsed_args["threads"].as<int>();
 	ignore_seq = parsed_args["ignore-seq"].as<bool>();
 	int hom_alt_split_radius = parsed_args["hom-alt-split-radius"].as<int>();
     if (parsed_args["all-imprecise"].as<bool>()) {
@@ -1113,19 +1114,7 @@ int main(int argc, char* argv[]) {
 		invs_csv_i[it->first] = new IntervalTree<std::shared_ptr<sv_t>>(it->second);
 	}
 
-	ctpl::thread_pool thread_pool(threads);
-    std::vector<std::future<void> > futures;
-	int BLOCK_SIZE = 1;
-	for (int i = 0; i < benchmark_svs.size(); i+=BLOCK_SIZE) {
-		std::shared_ptr<sv_t> bsv = benchmark_svs[i];
-		std::future<void> future = thread_pool.push(find_match, i, std::min(i+BLOCK_SIZE, (int) benchmark_svs.size()));
-		futures.push_back(std::move(future));
-	}
-	thread_pool.stop(true);
-    for (int i = 0; i < futures.size(); i++) {
-		futures[i].get();
-    }
-    futures.clear();
+	workers.run_blocks(benchmark_svs.size(), 64, find_match);
 
 	std::set<std::string> b_tps, c_tps, b_gt_tps, c_gt_tps, c_unknown;
 	std::unordered_map<std::string, sv_match_t*> unknown_match_by_called;
@@ -1247,7 +1236,7 @@ int main(int argc, char* argv[]) {
 	if (!report) {
 		for (sv_match_t& match : accepted_matches) {
 			std::cout << match.b_sv->id << " " << (match.c_sv == NULL ? "NONE" : match.c_sv->id);
-			std::cout << (match.rep ? " REP" : "") << std::endl;
+			std::cout << (match.rep ? " REP" : "") << '\n';
 		}
 	}
 	if (called_to_benchmark_gts_fout.is_open()) {
@@ -1412,4 +1401,8 @@ int main(int argc, char* argv[]) {
 		bcf_close(fn_fout);
 		bcf_hdr_destroy(fn_hdr);
 	}
+
+	called_to_benchmark_gts_fout.close();
+	wrong_gts_fout.close();
+	exit_without_cleanup();
 }

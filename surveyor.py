@@ -436,7 +436,7 @@ def call_candidate_variants(bam_fname, workdir, reference_fname, sample_name):
     ins_assembler_cmd = SURVEYOR_PATH + "/bin/insertions_assembler %s %s %s %s" % (workdir, reference_fname, sample_name, bam_fname)
     run_cmd(ins_assembler_cmd)
 
-    concat_cmd = SURVEYOR_PATH + "/bin/concat_vcf %s/intermediate_results/sr_dp.vcf.gz %s/intermediate_results/assembled_ins.vcf.gz %s/intermediate_results/out.vcf.gz" % (workdir, workdir, workdir)
+    concat_cmd = SURVEYOR_PATH + "/bin/concat_vcf %s/intermediate_results/sr_dp.vcf.gz %s/intermediate_results/assembled_ins.vcf.gz %s/intermediate_results/out.vcf.gz %d" % (workdir, workdir, workdir, cmd_args.threads)
     run_cmd(concat_cmd)
 
     normalise_cmd = SURVEYOR_PATH + "/bin/normalise %s/intermediate_results/out.vcf.gz %s/intermediate_results/out.norm.vcf.gz %s %d %d %d" % (workdir, workdir, reference_fname, cmd_args.threads, cmd_args.min_sv_size, max_is)

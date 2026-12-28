@@ -6,6 +6,7 @@
 #include <htslib/vcf.h>
 
 #include "DynamicIntervalTree.h"
+#include "parallel_vcf.h"
 #include "types.h"
 #include "vcf_utils.h"
 
@@ -82,25 +83,8 @@ bool junction_remap_ref_range_merge_condition(std::shared_ptr<sv_t> contained_sv
 	return contained_variants == containing_variants_in_contained_range;
 }
 
-int main(int argc, char* argv[]) {
-
-	std::string in_vcf_fname = argv[1];
-	std::string out_vcf_fname = argv[2];
-	std::string reference_fname = argv[3];
-	int n_threads = argc >= 5 ? std::max(1, std::stoi(argv[4])) : 1;
-
-	htsFile* in_vcf_file = bcf_open(in_vcf_fname.c_str(), "r");
-	bcf_hdr_t* in_vcf_hdr = bcf_hdr_read(in_vcf_file);
-	bcf1_t* b = bcf_init();
-	std::vector<std::shared_ptr<sv_t>> svs;
-	while (bcf_read(in_vcf_file, in_vcf_hdr, b) == 0) {
-		std::shared_ptr<sv_t> sv = bcf_to_sv(in_vcf_hdr, b);
-		if (sv == nullptr) {
-			throw std::runtime_error("Unexpected unsupported variant in internal VCF " + in_vcf_fname + ": " + std::string(b->d.id ? b->d.id : "<no-id>"));
-		}
-		svs.push_back(sv);
-	}
-
+// Returns the SVs of one contig that are not represented by another SV, in output order.
+std::vector<std::shared_ptr<sv_t>> merge_contig_svs(std::vector<std::shared_ptr<sv_t>> svs) {
 	std::stable_sort(svs.begin(), svs.end(), [](const std::shared_ptr<sv_t>& a, const std::shared_ptr<sv_t>& b) {
 		hts_pos_t a_jrr_len = a->junction_remap_ref_end - a->junction_remap_ref_beg;
 		hts_pos_t b_jrr_len = b->junction_remap_ref_end - b->junction_remap_ref_beg;
@@ -108,71 +92,85 @@ int main(int argc, char* argv[]) {
 		return priority(a.get()) < priority(b.get());
 	});
 
-	std::unordered_map<std::string, std::unique_ptr<DynamicIntervalTree<hts_pos_t, std::shared_ptr<sv_t>>>> svs_by_jrr;
+	DynamicIntervalTree<hts_pos_t, std::shared_ptr<sv_t>> svs_by_jrr;
 	std::vector<std::shared_ptr<sv_t>> surviving_svs;
 	std::unordered_map<std::string, std::shared_ptr<sv_t>> surviving_sv_keys;
 	for (std::shared_ptr<sv_t> sv : svs) {
-		if (surviving_sv_keys.count(sv->unique_key()) > 0) { // already seen an identical SV, skip this one
-			std::shared_ptr<sv_t> existing_sv = surviving_sv_keys[sv->unique_key()];
-			if (!existing_sv->is_pass() && sv->is_pass()) {
-				existing_sv->sample_info.filters.swap(sv->sample_info.filters);
+		std::shared_ptr<sv_t>& surviving_sv = surviving_sv_keys[sv->unique_key()];
+		if (surviving_sv) { // already seen an identical SV, skip this one
+			if (!surviving_sv->is_pass() && sv->is_pass()) {
+				surviving_sv->sample_info.filters.swap(sv->sample_info.filters);
 			}
 			continue;
 		}
 
 		if (has_junction_remap_ref_range(sv) && sv->junction_remap_ref_end > sv->junction_remap_ref_beg) {
-			auto tree_it = svs_by_jrr.find(sv->chr);
-
 			bool skip = false;
-			if (tree_it != svs_by_jrr.end()) {
-				std::vector<std::shared_ptr<sv_t>> larger_overlapping_svs = tree_it->second->query(sv->junction_remap_ref_beg, sv->junction_remap_ref_end - 1);
-				for (const auto& lo_sv : larger_overlapping_svs) {
-					if (junction_remap_ref_range_merge_condition(sv, lo_sv)) {
-						if (!lo_sv->is_pass() && sv->is_pass()) {
-							lo_sv->sample_info.filters.swap(sv->sample_info.filters);
-						}
-						skip = true;
-						break;
+			std::vector<std::shared_ptr<sv_t>> larger_overlapping_svs = svs_by_jrr.query(sv->junction_remap_ref_beg, sv->junction_remap_ref_end - 1);
+			for (const auto& lo_sv : larger_overlapping_svs) {
+				if (junction_remap_ref_range_merge_condition(sv, lo_sv)) {
+					if (!lo_sv->is_pass() && sv->is_pass()) {
+						lo_sv->sample_info.filters.swap(sv->sample_info.filters);
 					}
+					skip = true;
+					break;
 				}
 			}
 			if (skip) continue;
 
-			if (svs_by_jrr.count(sv->chr) == 0) {
-				svs_by_jrr[sv->chr] = std::unique_ptr<DynamicIntervalTree<hts_pos_t, std::shared_ptr<sv_t>>>(
-					new DynamicIntervalTree<hts_pos_t, std::shared_ptr<sv_t>>());
-			}
-			svs_by_jrr[sv->chr]->insert(sv->junction_remap_ref_beg, sv->junction_remap_ref_end - 1, sv);
+			svs_by_jrr.insert(sv->junction_remap_ref_beg, sv->junction_remap_ref_end - 1, sv);
 		}
 		surviving_svs.push_back(sv);
-		surviving_sv_keys[sv->unique_key()] = sv;
+		surviving_sv = sv;
 	}
+	std::sort(surviving_svs.begin(), surviving_svs.end(), sv_output_order);
+	return surviving_svs;
+}
 
-	// sv_output_order orders variants within a contig but does not compare
-	// contig names. Include the VCF header RID first so chromosome blocks remain
-	// continuous and downstream outputs can be indexed.
-	std::sort(surviving_svs.begin(), surviving_svs.end(), [in_vcf_hdr](
-			const std::shared_ptr<sv_t>& a, const std::shared_ptr<sv_t>& b) {
-		int a_rid = bcf_hdr_name2id(in_vcf_hdr, a->chr.c_str());
-		int b_rid = bcf_hdr_name2id(in_vcf_hdr, b->chr.c_str());
-		if (a_rid != b_rid) return a_rid < b_rid;
-		return sv_output_order(a, b);
-	});
+int main(int argc, char* argv[]) {
+
+	std::string in_vcf_fname = argv[1];
+	std::string out_vcf_fname = argv[2];
+	std::string reference_fname = argv[3];
+	int n_threads = argc >= 5 ? std::max(1, std::stoi(argv[4])) : 1;
+
+	vcf_workers_t workers(n_threads);
+	vcf_reader_t reader(in_vcf_fname, workers);
+	typedef std::vector<std::pair<int, std::shared_ptr<sv_t>>> sv_batch_t;
+	std::vector<std::vector<std::shared_ptr<sv_t>>> svs_by_contig;
+	reader.read<sv_batch_t>(
+		[&](bcf_hdr_t* hdr, bcf1_t* b, sv_batch_t& batch) {
+			std::shared_ptr<sv_t> sv = bcf_to_sv(hdr, b);
+			if (sv == nullptr) {
+				throw std::runtime_error("Unexpected unsupported variant in internal VCF " + in_vcf_fname + ": " + std::string(b->d.id ? b->d.id : "<no-id>"));
+			}
+			batch.push_back({b->rid, sv});
+		},
+		[&](sv_batch_t& batch) {
+			for (auto& rid_sv : batch) {
+				if (rid_sv.first >= svs_by_contig.size()) svs_by_contig.resize(rid_sv.first+1);
+				svs_by_contig[rid_sv.first].push_back(std::move(rid_sv.second));
+			}
+		});
+
+	workers.run_blocks(svs_by_contig.size(), 1, [&](size_t rid, size_t) { svs_by_contig[rid] = merge_contig_svs(std::move(svs_by_contig[rid])); });
+	std::vector<std::shared_ptr<sv_t>> surviving_svs;
+	for (auto& contig_svs : svs_by_contig) {
+		surviving_svs.insert(surviving_svs.end(), contig_svs.begin(), contig_svs.end());
+		contig_svs.clear();
+	}
 
 	// output
-	htsFile* out_vcf_file = bcf_open(out_vcf_fname.c_str(), "wz");
-	if (bcf_hdr_write(out_vcf_file, in_vcf_hdr) != 0) {
-		throw std::runtime_error("Failed to write the VCF header to " + out_vcf_fname + ".");
-	}
-
 	chr_seqs_map_t chr_seqs;
 	chr_seqs.read_fasta_into_map(reference_fname, true, n_threads);
-	for (std::shared_ptr<sv_t> sv : surviving_svs) {
-		sv2bcf(in_vcf_hdr, b, sv.get(), chr_seqs.get_seq(sv->chr), false);
-		if (bcf_write(out_vcf_file, in_vcf_hdr, b) != 0) {
-			throw std::runtime_error("Failed to write to " + out_vcf_fname + ".");
-		}
-	}
-
-	bcf_close(out_vcf_file);
+	bcf_hdr_t* hdr = reader.hdr.get();
+	vcf_writer_t writer(out_vcf_fname, hdr, workers);
+	writer.write_all(surviving_svs.size(), [&](size_t i, vcf_lines_t& lines) {
+		sv_t* sv = surviving_svs[i].get();
+		vcf_record_ptr_t b(bcf_init(), &bcf_destroy);
+		sv2bcf(hdr, b.get(), sv, chr_seqs.get_seq(sv->chr), false);
+		lines.add(hdr, b.get());
+	});
+	writer.close();
+	exit_without_cleanup();
 }

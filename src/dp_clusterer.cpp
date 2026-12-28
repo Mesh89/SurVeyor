@@ -17,6 +17,7 @@
 #include "vcf_utils.h"
 #include "clustering_utils.h"
 #include "coarse_coverage.h"
+#include "parallel_vcf.h"
 
 std::string workdir;
 
@@ -410,24 +411,25 @@ int main(int argc, char* argv[]) {
 	futures.clear();
 
 	std::string sr_vcf_fname = workdir + "/intermediate_results/sr.norm.dedup.vcf.gz";
-	htsFile* sr_vcf_file = bcf_open(sr_vcf_fname.c_str(), "r");
-	bcf_hdr_t* hdr = bcf_hdr_read(sr_vcf_file);
-
-	bcf1_t* bcf_entry = bcf_init();
-	while (bcf_read(sr_vcf_file, hdr, bcf_entry) == 0) {
-		std::shared_ptr<sv_t> sv = bcf_to_sv(hdr, bcf_entry);
-		if (sv == nullptr) {
-			throw std::runtime_error("Unexpected unsupported variant in internal VCF " + sr_vcf_fname + ": " + std::string(bcf_entry->d.id ? bcf_entry->d.id : "<no-id>"));
+	vcf_workers_t workers(config.threads);
+	vcf_reader_t sr_vcf_reader(sr_vcf_fname, workers);
+	bcf_hdr_t* hdr = sr_vcf_reader.hdr.get();
+	auto read_sv = [](bcf_hdr_t* hdr, bcf1_t* record, std::vector<std::shared_ptr<sv_t>>& svs) {
+		std::shared_ptr<sv_t> sv = bcf_to_sv(hdr, record);
+		if (sv == nullptr) throw std::runtime_error("Unexpected unsupported variant in internal VCF: " + std::string(record->d.id ? record->d.id : "<no-id>"));
+		svs.push_back(sv);
+	};
+	sr_vcf_reader.read<std::vector<std::shared_ptr<sv_t>>>(read_sv, [](std::vector<std::shared_ptr<sv_t>>& svs) {
+		for (const auto& sv : svs) {
+			if (sv->svtype() == "DEL" && sv->is_pass()) {
+				del_sr_entries_by_chr[sv->chr].push_back(std::dynamic_pointer_cast<deletion_t>(sv));
+			} else if (sv->svtype() == "DUP" && sv->is_pass()) {
+				dup_sr_entries_by_chr[sv->chr].push_back(std::dynamic_pointer_cast<duplication_t>(sv));
+			} else {
+				other_svs_entries_by_chr[sv->chr].push_back(sv);
+			}
 		}
-		if (sv->svtype() == "DEL" && sv->is_pass()) {
-			del_sr_entries_by_chr[sv->chr].push_back(std::dynamic_pointer_cast<deletion_t>(sv));
-		} else if (sv->svtype() == "DUP" && sv->is_pass()) {
-			dup_sr_entries_by_chr[sv->chr].push_back(std::dynamic_pointer_cast<duplication_t>(sv));
-		} else {
-			other_svs_entries_by_chr[sv->chr].push_back(sv);
-		}
-	}
-	bcf_close(sr_vcf_file);
+	});
 
 	// merge SR and DISC
 	ctpl::thread_pool thread_pool2(config.threads);
@@ -456,26 +458,24 @@ int main(int argc, char* argv[]) {
 	}
 	futures.clear();
 
-	std::string dp_vcf_fname = workdir + "/intermediate_results/dp.vcf.gz";
-	htsFile* dp_vcf_file = bcf_open(dp_vcf_fname.c_str(), "wz");
-	if (bcf_hdr_write(dp_vcf_file, hdr) != 0) {
-		throw std::runtime_error("Failed to write the VCF header to " + dp_vcf_fname + ".");
-	}
-
 	// read dp inversions dp_invs.vcf.gz
-	std::string dp_inv_vcf_fname = workdir + "/intermediate_results/dp_invs.vcf.gz";
-	htsFile* dp_inv_vcf_file = bcf_open(dp_inv_vcf_fname.c_str(), "r");
-	bcf_hdr_t* hdr_inv = bcf_hdr_read(dp_inv_vcf_file);
-
 	std::unordered_map<std::string, std::vector<std::shared_ptr<sv_t>>> dp_svs_by_chr;
-	while (bcf_read(dp_inv_vcf_file, hdr_inv, bcf_entry) == 0) {
-		std::shared_ptr<sv_t> sv = bcf_to_sv(hdr_inv, bcf_entry);
-		if (sv == nullptr) {
-			throw std::runtime_error("Unexpected unsupported variant in internal VCF " + dp_inv_vcf_fname + ": " + std::string(bcf_entry->d.id ? bcf_entry->d.id : "<no-id>"));
-		}
-		dp_svs_by_chr[sv->chr].push_back(sv);
-	}
+	vcf_reader_t dp_inv_vcf_reader(workdir + "/intermediate_results/dp_invs.vcf.gz", workers);
+	dp_inv_vcf_reader.read<std::vector<std::shared_ptr<sv_t>>>(read_sv, [&](std::vector<std::shared_ptr<sv_t>>& svs) {
+		for (const auto& sv : svs) dp_svs_by_chr[sv->chr].push_back(sv);
+	});
 
+	auto write_svs = [&](const std::string& vcf_fname, const std::vector<std::shared_ptr<sv_t>>& svs) {
+		vcf_writer_t writer(vcf_fname, hdr, workers);
+		writer.write_all(svs.size(), [&](size_t i, vcf_lines_t& lines) {
+			vcf_record_ptr_t record(bcf_init(), &bcf_destroy);
+			sv2bcf(hdr, record.get(), svs[i].get(), chr_seqs.get_seq(svs[i]->chr));
+			lines.add(hdr, record.get());
+		});
+		writer.close_and_index();
+	};
+
+	std::vector<std::shared_ptr<sv_t>> dp_svs;
 	int del_id = 0, dup_id = 0;
 	for (std::string& contig_name : chr_seqs.ordered_contigs) {
 		auto& deletions = deletions_by_chr[contig_name];
@@ -486,40 +486,22 @@ int main(int argc, char* argv[]) {
 		dp_svs_by_chr[contig_name].insert(dp_svs_by_chr[contig_name].end(), deletions.begin(), deletions.end());
 		dp_svs_by_chr[contig_name].insert(dp_svs_by_chr[contig_name].end(), duplications.begin(), duplications.end());
 		std::sort(dp_svs_by_chr[contig_name].begin(), dp_svs_by_chr[contig_name].end(), sv_output_order);
-		for (const auto& dp_sv : dp_svs_by_chr[contig_name]) {
-			sv2bcf(hdr, bcf_entry, dp_sv.get(), chr_seqs.get_seq(contig_name));
-			if (bcf_write(dp_vcf_file, hdr, bcf_entry) != 0) {
-				throw std::runtime_error("Failed to write to " + dp_vcf_fname + ".");
-			}
-		}
+		dp_svs.insert(dp_svs.end(), dp_svs_by_chr[contig_name].begin(), dp_svs_by_chr[contig_name].end());
 	}
+	write_svs(workdir + "/intermediate_results/dp.vcf.gz", dp_svs);
 
-	bcf_close(dp_vcf_file);
-
-	tbx_index_build(dp_vcf_fname.c_str(), 0, &tbx_conf_vcf);
-
-	std::string merged_vcf_fname = workdir + "/intermediate_results/sr_dp.vcf.gz";
-	htsFile* merged_vcf_file = bcf_open(merged_vcf_fname.c_str(), "wz");
-	if (bcf_hdr_write(merged_vcf_file, hdr) != 0) {
-		throw std::runtime_error("Failed to write the VCF header to " + merged_vcf_fname + ".");
+	std::vector<std::vector<std::shared_ptr<sv_t>>> entries_by_contig(chr_seqs.ordered_contigs.size());
+	for (size_t i = 0; i < entries_by_contig.size(); i++) {
+		const std::string& contig_name = chr_seqs.ordered_contigs[i];
+		std::vector<std::shared_ptr<sv_t>>& entries = entries_by_contig[i];
+		entries = dp_svs_by_chr[contig_name];
+		entries.insert(entries.end(), del_sr_entries_by_chr[contig_name].begin(), del_sr_entries_by_chr[contig_name].end());
+		entries.insert(entries.end(), dup_sr_entries_by_chr[contig_name].begin(), dup_sr_entries_by_chr[contig_name].end());
+		entries.insert(entries.end(), other_svs_entries_by_chr[contig_name].begin(), other_svs_entries_by_chr[contig_name].end());
 	}
-
-	for (std::string& contig_name : chr_seqs.ordered_contigs) {
-		std::vector<std::shared_ptr<sv_t>> all_entries;
-		all_entries.insert(all_entries.end(), dp_svs_by_chr[contig_name].begin(), dp_svs_by_chr[contig_name].end());
-		all_entries.insert(all_entries.end(), del_sr_entries_by_chr[contig_name].begin(), del_sr_entries_by_chr[contig_name].end());
-		all_entries.insert(all_entries.end(), dup_sr_entries_by_chr[contig_name].begin(), dup_sr_entries_by_chr[contig_name].end());
-		all_entries.insert(all_entries.end(), other_svs_entries_by_chr[contig_name].begin(), other_svs_entries_by_chr[contig_name].end());
-		std::sort(all_entries.begin(), all_entries.end(), sv_output_order);
-		for (const auto& sv : all_entries) {
-			sv2bcf(hdr, bcf_entry, sv.get(), chr_seqs.get_seq(contig_name));
-			if (bcf_write(merged_vcf_file, hdr, bcf_entry) != 0) {
-				throw std::runtime_error("Failed to write to " + merged_vcf_fname + ".");
-			}
-		}
-	}
-
-	bcf_close(merged_vcf_file);
-
-	tbx_index_build(merged_vcf_fname.c_str(), 0, &tbx_conf_vcf);
+	workers.run_blocks(entries_by_contig.size(), 1, [&](size_t i, size_t) { std::sort(entries_by_contig[i].begin(), entries_by_contig[i].end(), sv_output_order); });
+	std::vector<std::shared_ptr<sv_t>> all_entries;
+	for (const auto& entries : entries_by_contig) all_entries.insert(all_entries.end(), entries.begin(), entries.end());
+	write_svs(workdir + "/intermediate_results/sr_dp.vcf.gz", all_entries);
+	exit_without_cleanup();
 }

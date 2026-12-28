@@ -1,6 +1,6 @@
 #include "htslib/hts.h"
 #include "vcf_utils.h"
-#include <htslib/tbx.h>
+#include "parallel_vcf.h"
 #include <htslib/vcf.h>
 #include <iostream>
 #include <sstream>
@@ -17,47 +17,34 @@ struct gt_record_t {
 };
 
 // Load gt_vcf records, retaining only the one with the highest EPR for each unique ID
-std::unordered_map<std::string, gt_record_t> load_gt_vcf(std::string gt_vcf_fname) {
-    htsFile* fp = bcf_open(gt_vcf_fname.c_str(), "r");
-    if (!fp) {
-        std::cerr << "Error opening " << gt_vcf_fname << std::endl;
-        exit(1);
-    }
-    bcf_hdr_t* hdr = bcf_hdr_read(fp);
-
-    bcf1_t* b = bcf_init();
+std::unordered_map<std::string, gt_record_t> load_gt_vcf(vcf_reader_t& reader) {
+    typedef std::vector<std::pair<std::string, gt_record_t>> gt_batch_t;
     std::unordered_map<std::string, gt_record_t> gt_records;
-
-    while (bcf_read(fp, hdr, b) == 0) {
-        bcf_unpack(b, BCF_UN_STR);
-        
-        std::string id = b->d.id;
-        if (id.size() >= 4 && id.compare(id.size() - 4, 4, "_DUP") == 0) {
-            id = id.substr(0, id.size() - 4);
-        }
-
-        float epr = get_sv_epr(hdr, b);
-        auto it = gt_records.find(id);
-
-        if (it == gt_records.end() || epr > it->second.epr) {
-            if (it != gt_records.end()) {
-                bcf_destroy(it->second.record);
+    reader.read<gt_batch_t>(
+        [](bcf_hdr_t* hdr, bcf1_t* b, gt_batch_t& batch) {
+            bcf_unpack(b, BCF_UN_STR);
+            std::string id = b->d.id;
+            if (id.size() >= 4 && id.compare(id.size() - 4, 4, "_DUP") == 0) {
+                id = id.substr(0, id.size() - 4);
             }
-            gt_records[id] = { bcf_dup(b), epr };
-        }
-    }
-
-    bcf_destroy(b);
-    bcf_hdr_destroy(hdr);
-    bcf_close(fp);
+            batch.push_back({id, {bcf_dup(b), get_sv_epr(hdr, b)}});
+        },
+        [&](gt_batch_t& batch) {
+            for (auto& id_record : batch) {
+                gt_record_t& record = id_record.second;
+                auto inserted = gt_records.emplace(id_record.first, record);
+                if (inserted.second) continue;
+                gt_record_t& previous = inserted.first->second;
+                if (record.epr > previous.epr) std::swap(record, previous);
+                bcf_destroy(record.record);
+            }
+        });
     return gt_records;
 }
 
 // Copy FORMAT/GT from gt_vcf to base_vcf for matching IDs
-void copy_all_format_to_base(bcf_hdr_t* base_hdr, htsFile* base_fp, const std::unordered_map<std::string, gt_record_t>& gt_records, bcf_hdr_t* gt_hdr, htsFile* out_fp, bcf_hdr_t* out_hdr) {
-    bcf1_t* b = bcf_init();
-
-    while (bcf_read(base_fp, base_hdr, b) == 0) {
+void copy_all_format_to_base(vcf_reader_t& base_reader, const std::unordered_map<std::string, gt_record_t>& gt_records, bcf_hdr_t* gt_hdr, vcf_writer_t& writer, bcf_hdr_t* out_hdr) {
+    base_reader.read<vcf_lines_t>([&](bcf_hdr_t* base_hdr, bcf1_t* b, vcf_lines_t& lines) {
         bcf_unpack(b, BCF_UN_STR);
 
         if (bcf_translate(out_hdr, base_hdr, b) != 0) {
@@ -69,7 +56,9 @@ void copy_all_format_to_base(bcf_hdr_t* base_hdr, htsFile* base_fp, const std::u
         std::string id = b->d.id;
         auto it = gt_records.find(id);
         if (it != gt_records.end()) {
-            bcf1_t* gt_record = it->second.record;
+            // Unpacked records are large, so unpack a temporary copy.
+            vcf_record_ptr_t gt_record_copy(bcf_dup(it->second.record), &bcf_destroy);
+            bcf1_t* gt_record = gt_record_copy.get();
             bcf_unpack(gt_record, BCF_UN_ALL);
             
             // if SVTYPE of gt_record is DUP and SVTYPE of base_record is INS, add GT_AS_DUP tag
@@ -80,7 +69,7 @@ void copy_all_format_to_base(bcf_hdr_t* base_hdr, htsFile* base_fp, const std::u
             }
 
             int32_t* gt = NULL, ngt = 0;
-            int gt_ret = bcf_get_genotypes(gt_hdr, it->second.record, &gt, &ngt);
+            int gt_ret = bcf_get_genotypes(gt_hdr, gt_record, &gt, &ngt);
 
             if (gt_ret > 0) {
                 bcf_update_genotypes(out_hdr, b, gt, ngt);
@@ -157,13 +146,9 @@ void copy_all_format_to_base(bcf_hdr_t* base_hdr, htsFile* base_fp, const std::u
             bcf_update_genotypes(out_hdr, b, missing_gt, 2);
         }
 
-        if (bcf_write(out_fp, out_hdr, b) < 0) {
-            std::cerr << "Error writing record to output VCF" << std::endl;
-            exit(1);
-        }
-    }
-
-    bcf_destroy(b);
+        lines.add(out_hdr, b);
+    },
+    [&](vcf_lines_t& lines) { writer.write(lines); });
 }
 
 int main(int argc, char** argv) {
@@ -178,27 +163,18 @@ int main(int argc, char** argv) {
     std::string sample = argv[4];
     int n_threads = argc == 6 ? std::max(1, std::stoi(argv[5])) : 4;
 
-    // Load gt_vcf records, keeping the one with the highest EPR per ID
-    auto gt_records = load_gt_vcf(gt_vcf_fname);
+    vcf_workers_t workers(n_threads);
 
-    htsFile* base_fp = bcf_open(base_vcf_fname.c_str(), "r");
-    if (!base_fp) {
-        std::cerr << "Error opening base VCF file: " << base_vcf_fname << std::endl;
-        return 1;
-    }
-    bcf_hdr_t* base_hdr = bcf_hdr_read(base_fp);
+    // Load gt_vcf records, keeping the one with the highest EPR per ID
+    vcf_reader_t gt_reader(gt_vcf_fname, workers);
+    bcf_hdr_t* gt_hdr = gt_reader.hdr.get();
+    auto gt_records = load_gt_vcf(gt_reader);
 
     // reset samples in out header
-    bcf_hdr_t* out_hdr = bcf_subset_header(base_hdr, sample, imap);
+    vcf_reader_t base_reader(base_vcf_fname, workers);
+    bcf_hdr_t* out_hdr = bcf_subset_header(base_reader.hdr.get(), sample, imap);
     add_fmt_tags(out_hdr);
     int len = 0;
-
-    htsFile* gt_fp = bcf_open(gt_vcf_fname.c_str(), "r");
-    if (!gt_fp) {
-        std::cerr << "Error opening " << gt_vcf_fname << std::endl;
-        exit(1);
-    }
-    bcf_hdr_t* gt_hdr = bcf_hdr_read(gt_fp);
 
     const char* training_set_header_key = "SurVeyorTrainingSetSHA256";
     bcf_hrec_t* training_set_hrec = bcf_hdr_get_hrec(gt_hdr, BCF_HL_GEN, training_set_header_key, NULL, NULL);
@@ -222,36 +198,9 @@ int main(int argc, char** argv) {
     const char* gt_as_dup_tag = "##INFO=<ID=GT_AS_DUP,Number=1,Type=String,Description=\"This insertions was genotyped as the duplication provided in this field.\">";
     bcf_hdr_add_hrec(out_hdr, bcf_hdr_parse_line(out_hdr, gt_as_dup_tag, &len));
     
-    htsFile* out_fp = bcf_open(out_vcf_fname.c_str(), "wz");
-    if (!out_fp) {
-        std::cerr << "Error opening " << out_vcf_fname << std::endl;
-        exit(1);
-    }
-    if (hts_set_threads(out_fp, n_threads) != 0) {
-        std::cerr << "Error enabling multithreaded compression for " << out_vcf_fname << std::endl;
-        exit(1);
-    }
-    if (bcf_hdr_write(out_fp, out_hdr) < 0) {
-        std::cerr << "Error writing header to output VCF" << std::endl;
-        exit(1);
-    }
-
     // Write updated records to base_vcf
-    copy_all_format_to_base(base_hdr, base_fp, gt_records, gt_hdr, out_fp, out_hdr);
-    
-    // Cleanup
-    for (auto &pair : gt_records) {
-        bcf_destroy(pair.second.record);
-    }
-    bcf_hdr_destroy(gt_hdr);
-    bcf_close(gt_fp);
-    bcf_hdr_destroy(base_hdr);
-    bcf_close(base_fp);
-    bcf_hdr_destroy(out_hdr);
-    bcf_close(out_fp);
-
-    if (tbx_index_build(out_vcf_fname.c_str(), 0, &tbx_conf_vcf) != 0) {
-        std::cerr << "Error indexing output VCF: " << out_vcf_fname << std::endl;
-        return 1;
-    }
+    vcf_writer_t writer(out_vcf_fname, out_hdr, workers);
+    copy_all_format_to_base(base_reader, gt_records, gt_hdr, writer, out_hdr);
+    writer.close_and_index();
+    exit_without_cleanup();
 }

@@ -4,50 +4,35 @@
 #include <string>
 
 #include "htslib/vcf.h"
-#include "htslib/thread_pool.h"
+#include "../src/parallel_vcf.h"
 #include "../src/vcf_utils.h"
 
-typedef std::unique_ptr<htsFile, decltype(&hts_close)> vcf_file_t;
-
-vcf_file_t open_vcf(const std::string& filename, const char* mode, htsThreadPool& pool) {
-    vcf_file_t file(bcf_open(filename.c_str(), mode), &hts_close);
-    if (file == NULL) throw std::runtime_error("Failed to open " + filename + ".");
-    if (pool.pool && hts_set_opt(file.get(), HTS_OPT_THREAD_POOL, &pool) != 0) throw std::runtime_error("Failed to attach the shared VCF thread pool to " + filename + ".");
-    return file;
-}
+struct split_lines_t {
+    vcf_lines_t ins_to_dup, remaining;
+};
 
 void split_ins_to_dup(const std::string& input_fname, const std::string& ins_to_dup_fname, const std::string& remaining_fname, int n_threads) {
-    htsThreadPool pool = {NULL, 0};
-    if (n_threads > 1) {
-        pool.pool = hts_tpool_init(n_threads - 1);
-        if (pool.pool == NULL) throw std::runtime_error("Failed to create the shared VCF thread pool.");
-    }
-    std::unique_ptr<hts_tpool, decltype(&hts_tpool_destroy)> pool_guard(pool.pool, &hts_tpool_destroy);
-    vcf_file_t in = open_vcf(input_fname, "r", pool);
-    std::unique_ptr<bcf_hdr_t, decltype(&bcf_hdr_destroy)> hdr(bcf_hdr_read(in.get()), &bcf_hdr_destroy);
-    if (hdr == NULL) throw std::runtime_error("Failed to read the header from " + input_fname + ".");
-    vcf_file_t ins_to_dup = open_vcf(ins_to_dup_fname, "wz", pool);
-    vcf_file_t remaining = open_vcf(remaining_fname, "wz", pool);
-    if (bcf_hdr_write(ins_to_dup.get(), hdr.get()) != 0 || bcf_hdr_write(remaining.get(), hdr.get()) != 0) throw std::runtime_error("Failed to write a VCF header.");
-    std::unique_ptr<bcf1_t, decltype(&bcf_destroy)> record(bcf_init(), &bcf_destroy);
-    if (record == NULL) throw std::runtime_error("Failed to allocate a VCF record.");
-    int status;
-    while ((status = bcf_read(in.get(), hdr.get(), record.get())) == 0) {
-        bcf_unpack(record.get(), BCF_UN_STR);
-        bool converted = bcf_get_info(hdr.get(), record.get(), "INS_TO_DUP") != NULL;
-        if (converted) {
-            std::string id = record->d.id;
-            id.resize(id.size() > 4 ? id.size()-4 : 0);
-            if (bcf_update_id(hdr.get(), record.get(), id.c_str()) != 0) throw std::runtime_error("Failed to update a VCF ID.");
-        }
-        normalize_vcf_end(hdr.get(), record.get());
-        if (bcf_write(converted ? ins_to_dup.get() : remaining.get(), hdr.get(), record.get()) != 0) throw std::runtime_error("Failed to write a VCF record.");
-    }
-    if (status != -1) throw std::runtime_error("Failed to read records from " + input_fname + ".");
-    int in_close_result = hts_close(in.release()), ins_to_dup_close_result = hts_close(ins_to_dup.release()), remaining_close_result = hts_close(remaining.release());
-    if (in_close_result != 0) throw std::runtime_error("Failed to finalize reading " + input_fname + ".");
-    if (ins_to_dup_close_result != 0) throw std::runtime_error("Failed to finalize " + ins_to_dup_fname + ".");
-    if (remaining_close_result != 0) throw std::runtime_error("Failed to finalize " + remaining_fname + ".");
+    vcf_workers_t workers(n_threads);
+    vcf_reader_t in(input_fname, workers);
+    vcf_writer_t ins_to_dup(ins_to_dup_fname, in.hdr.get(), workers), remaining(remaining_fname, in.hdr.get(), workers);
+    in.read<split_lines_t>(
+        [](bcf_hdr_t* hdr, bcf1_t* record, split_lines_t& lines) {
+            bcf_unpack(record, BCF_UN_STR);
+            bool converted = bcf_get_info(hdr, record, "INS_TO_DUP") != NULL;
+            if (converted) {
+                std::string id = record->d.id;
+                id.resize(id.size() > 4 ? id.size()-4 : 0);
+                if (bcf_update_id(hdr, record, id.c_str()) != 0) throw std::runtime_error("Failed to update a VCF ID.");
+            }
+            normalize_vcf_end(hdr, record);
+            (converted ? lines.ins_to_dup : lines.remaining).add(hdr, record);
+        },
+        [&](split_lines_t& lines) {
+            ins_to_dup.write(lines.ins_to_dup);
+            remaining.write(lines.remaining);
+        });
+    ins_to_dup.close();
+    remaining.close();
 }
 
 int main(int argc, char** argv) {

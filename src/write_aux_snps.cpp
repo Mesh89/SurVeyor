@@ -1,7 +1,6 @@
 #include <algorithm>
 #include <cstring>
 #include <functional>
-#include <future>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -10,12 +9,10 @@
 #include <fstream>
 
 #include <htslib/sam.h>
-#include <htslib/synced_bcf_reader.h>
-#include <htslib/tbx.h>
 #include <htslib/vcf.h>
-#include "../libs/cptl_stl.h"
 #include "DynamicIntervalTree.h"
 #include "SegTree.h"
+#include "parallel_vcf.h"
 #include "types.h"
 #include "vcf_utils.h"
 
@@ -28,12 +25,6 @@ bool is_haploid_region(const std::string& chr, hts_pos_t start, hts_pos_t end) {
     auto par_tree = par_regions.find(chr);
     return config.haploid_contigs.count(chr) &&
         (par_tree == par_regions.end() || par_tree->second->query(start, end).empty());
-}
-
-void index_vcf(const std::string& vcf_fname) {
-    if (tbx_index_build(vcf_fname.c_str(), 0, &tbx_conf_vcf) != 0) {
-        throw std::runtime_error("Failed to index " + vcf_fname + ".");
-    }
 }
 
 void copy_hp_info(bcf_hdr_t* hdr, bcf1_t* src, bcf1_t* dest) {
@@ -466,41 +457,7 @@ struct chrom_variants_t {
     std::vector<bcf1_t*> svs;
 };
 
-bcf_srs_t* open_region_reader(const std::string& vcf_fname, const std::string& chrom) {
-    bcf_srs_t* reader = bcf_sr_init();
-    bcf_sr_set_opt(reader, BCF_SR_REQUIRE_IDX);
-    std::string region = "{" + chrom + "}";
-    if (bcf_sr_set_regions(reader, region.c_str(), 0) < 0 || !bcf_sr_add_reader(reader, vcf_fname.c_str())) {
-        std::string error = bcf_sr_strerror(reader->errnum);
-        bcf_sr_destroy(reader);
-        throw std::runtime_error("Failed to open " + vcf_fname + " for chromosome " + chrom + ": " + error + ".");
-    }
-    return reader;
-}
-
-void process_variants(int, const std::string& in_vcf_fname, const std::string& chrom, char* chr_seq, bcf_hdr_t* in_vcf_hdr,
-                      chrom_variants_t& variants, bool write_aux_snp) {
-    bcf_srs_t* input_reader = open_region_reader(in_vcf_fname, chrom);
-    while (bcf_sr_next_line(input_reader)) {
-        bcf1_t* record = bcf_dup(bcf_sr_get_line(input_reader, 0));
-        std::shared_ptr<sv_t> sv = bcf_to_sv(in_vcf_hdr, record);
-        if (sv == nullptr) {
-            throw std::runtime_error("Failed to parse variant " + get_record_id(record) + ".");
-        }
-        variants.input_records.push_back(record);
-        variants.input_hpids.push_back(sv->hpid);
-        variants.hpid_counts[sv->hpid]++;
-    }
-    if (input_reader->errnum) {
-        std::string error = bcf_sr_strerror(input_reader->errnum);
-        bcf_sr_destroy(input_reader);
-        for (bcf1_t* record : variants.input_records) bcf_destroy(record);
-        variants.input_records.clear();
-        variants.input_hpids.clear();
-        throw std::runtime_error("Failed to read variants on chromosome " + chrom + ": " + error + ".");
-    }
-    bcf_sr_destroy(input_reader);
-
+void process_variants(const std::string& chrom, char* chr_seq, bcf_hdr_t* in_vcf_hdr, chrom_variants_t& variants, bool write_aux_snp) {
     std::unordered_set<bcf1_t*> aux_records;
     for (size_t record_idx = 0; record_idx < variants.input_records.size(); record_idx++) {
         bcf1_t* b = variants.input_records[record_idx];
@@ -598,15 +555,6 @@ void process_variants(int, const std::string& in_vcf_fname, const std::string& c
     make_multiallelic(in_vcf_hdr, variants.small_variants);
 }
 
-void destroy_variants(int, chrom_variants_t& variants) {
-    for (bcf1_t* record : variants.records) {
-        bcf_destroy(record);
-    }
-    variants.records.clear();
-    variants.small_variants.clear();
-    variants.svs.clear();
-}
-
 int main(int argc, char* argv[]) {
     std::string in_vcf_fname = argv[1];
     std::string out_smvars_prefix = argv[2];
@@ -631,28 +579,35 @@ int main(int argc, char* argv[]) {
     chr_seqs_map_t chr_seqs;
     chr_seqs.read_fasta_into_map(reference_fname, true, config.threads);
 
-    htsFile* in_vcf_file = bcf_open(in_vcf_fname.c_str(), "r");
-    if (in_vcf_file == NULL) {
-        throw std::runtime_error("Failed to open " + in_vcf_fname + " for reading.");
-    }
-    bcf_hdr_t* in_vcf_hdr = bcf_hdr_read(in_vcf_file);
-    int n_chroms = 0;
-    const char** chrom_names = bcf_hdr_seqnames(in_vcf_hdr, &n_chroms);
+    vcf_workers_t workers(config.threads);
+    vcf_reader_t reader(in_vcf_fname, workers);
+    bcf_hdr_t* in_vcf_hdr = reader.hdr.get();
+    int n_chroms = in_vcf_hdr->n[BCF_DT_CTG];
     std::vector<chrom_variants_t> variants_by_chrom(n_chroms);
-    hts_close(in_vcf_file);
+    typedef std::vector<std::pair<bcf1_t*, int>> record_batch_t; // records and their HPID
+    reader.read<record_batch_t>(
+        [](bcf_hdr_t* hdr, bcf1_t* b, record_batch_t& batch) {
+            bcf1_t* record = bcf_dup(b);
+            std::shared_ptr<sv_t> sv = bcf_to_sv(hdr, record);
+            if (sv == nullptr) {
+                throw std::runtime_error("Failed to parse variant " + get_record_id(record) + ".");
+            }
+            batch.push_back({record, sv->hpid});
+        },
+        [&](record_batch_t& batch) {
+            for (const auto& record_hpid : batch) {
+                chrom_variants_t& variants = variants_by_chrom[record_hpid.first->rid];
+                variants.input_records.push_back(record_hpid.first);
+                variants.input_hpids.push_back(record_hpid.second);
+                variants.hpid_counts[record_hpid.second]++;
+            }
+        });
 
-    ctpl::thread_pool thread_pool(config.threads);
-    std::vector<std::future<void>> futures;
-    for (int rid = 0; rid < n_chroms; rid++) {
-        std::string chrom = chrom_names[rid];
-        std::future<void> future = thread_pool.push(process_variants, in_vcf_fname, chrom, chr_seqs.get_seq(chrom), in_vcf_hdr, std::ref(variants_by_chrom[rid]), write_aux_snp);
-        futures.push_back(std::move(future));
-    }
-    thread_pool.stop(true);
-    for (int i = 0; i < futures.size(); i++) {
-        futures[i].get();
-    }
-    futures.clear();
+    workers.run_blocks(n_chroms, 1, [&](size_t rid, size_t) {
+        if (variants_by_chrom[rid].input_records.empty()) return;
+        std::string chrom = bcf_hdr_id2name(in_vcf_hdr, rid);
+        process_variants(chrom, chr_seqs.get_seq(chrom), in_vcf_hdr, variants_by_chrom[rid], write_aux_snp);
+    });
 
     std::vector<bcf1_t*> small_variants, svs;
     for (int rid = 0; rid < n_chroms; rid++) {
@@ -660,56 +615,13 @@ int main(int argc, char* argv[]) {
         small_variants.insert(small_variants.end(), variants.small_variants.begin(), variants.small_variants.end());
         svs.insert(svs.end(), variants.svs.begin(), variants.svs.end());
     }
-    free(chrom_names);
 
-    htsFile* out_smvars_vcf_file = bcf_open(out_smvars_vcf_fname.c_str(), "wz");
-    if (out_smvars_vcf_file == NULL) {
-        throw std::runtime_error("Failed to open " + out_smvars_vcf_fname + " for writing.");
-    }
-    if (hts_set_threads(out_smvars_vcf_file, config.threads) != 0) {
-        throw std::runtime_error("Failed to enable multithreaded compression for " + out_smvars_vcf_fname + ".");
-    }
-    if (bcf_hdr_write(out_smvars_vcf_file, in_vcf_hdr) != 0) {
-        throw std::runtime_error("Failed to write the VCF header to " + out_smvars_vcf_fname + ".");
-    }
-    for (bcf1_t* small_variant : small_variants) {
-        if (bcf_write(out_smvars_vcf_file, in_vcf_hdr, small_variant) != 0) {
-            throw std::runtime_error("Failed to write VCF record to " + out_smvars_vcf_fname);
-        }
-    }
-    hts_close(out_smvars_vcf_file);
-    index_vcf(out_smvars_vcf_fname);
+    vcf_writer_t smvars_writer(out_smvars_vcf_fname, in_vcf_hdr, workers);
+    smvars_writer.write_all(small_variants.size(), [&](size_t i, vcf_lines_t& lines) { lines.add(in_vcf_hdr, small_variants[i]); });
+    smvars_writer.close_and_index();
 
-    htsFile* out_stvars_vcf_file = bcf_open(out_stvars_vcf_fname.c_str(), "wz");
-    if (out_stvars_vcf_file == NULL) {
-        throw std::runtime_error("Failed to open " + out_stvars_vcf_fname + " for writing.");
-    }
-    if (hts_set_threads(out_stvars_vcf_file, config.threads) != 0) {
-        throw std::runtime_error("Failed to enable multithreaded compression for " + out_stvars_vcf_fname + ".");
-    }
-    if (bcf_hdr_write(out_stvars_vcf_file, in_vcf_hdr) != 0) {
-        throw std::runtime_error("Failed to write the VCF header to " + out_stvars_vcf_fname + ".");
-    }
-    for (bcf1_t* sv : svs) {
-        if (bcf_write(out_stvars_vcf_file, in_vcf_hdr, sv) != 0) {
-            throw std::runtime_error("Failed to write VCF record to " + out_stvars_vcf_fname);
-        }
-    }
-    hts_close(out_stvars_vcf_file);
-    index_vcf(out_stvars_vcf_fname);
-
-    small_variants.clear();
-    svs.clear();
-    ctpl::thread_pool cleanup_thread_pool(config.threads);
-    for (int rid = 0; rid < n_chroms; rid++) {
-        if (variants_by_chrom[rid].records.empty()) continue;
-        std::future<void> future = cleanup_thread_pool.push(destroy_variants, std::ref(variants_by_chrom[rid]));
-        futures.push_back(std::move(future));
-    }
-    cleanup_thread_pool.stop(true);
-    for (int i = 0; i < futures.size(); i++) {
-        futures[i].get();
-    }
-
-    bcf_hdr_destroy(in_vcf_hdr);
+    vcf_writer_t stvars_writer(out_stvars_vcf_fname, in_vcf_hdr, workers);
+    stvars_writer.write_all(svs.size(), [&](size_t i, vcf_lines_t& lines) { lines.add(in_vcf_hdr, svs[i]); });
+    stvars_writer.close_and_index();
+    exit_without_cleanup();
 }

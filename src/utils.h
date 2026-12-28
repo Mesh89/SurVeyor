@@ -14,6 +14,7 @@
 #include <random>
 #include <unistd.h>
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <atomic>
 #include <future>
@@ -24,6 +25,11 @@
 #include "htslib/hts.h"
 #include "htslib/kseq.h"
 KSEQ_INIT(int, read)
+
+// Ends a program that has closed its output files, without returning from main: destroying millions of variants takes several seconds.
+inline void exit_without_cleanup() {
+    std::exit(EXIT_SUCCESS);
+}
 
 struct config_t {
 

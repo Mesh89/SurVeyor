@@ -5,6 +5,7 @@
 #include "htslib/sam.h"
 #include "htslib/vcf.h"
 
+#include "../src/parallel_vcf.h"
 #include "../src/vcf_utils.h"
 #include "../src/utils.h"
 
@@ -41,29 +42,19 @@ void load_compare_tiebreak_fields(bcf_hdr_t* hdr, bcf1_t* line, sv_t* sv) {
     sv->sample_info.ext_alt_consensus2_metrics.alt_score = get_optional_format_int32(hdr, line, "XAAS2");
 }
 
-std::vector<std::shared_ptr<sv_t>> read_sv_list(const char* filename) {
-	std::vector<std::shared_ptr<sv_t>> svs;
-    htsFile* file = bcf_open(filename, "r");
-    if (file == NULL) {
-        throw std::runtime_error("Error: could not open file " + std::string(filename));
-    }
-    bcf_hdr_t* hdr = bcf_hdr_read(file);
-    if (hdr == NULL) {
-        bcf_close(file);
-        throw std::runtime_error("Error: could not read header from file " + std::string(filename));
-    }
-    bcf1_t* line = bcf_init();
-    while (bcf_read(file, hdr, line) == 0) {
-        std::shared_ptr<sv_t> sv = bcf_to_sv(hdr, line);
-        if (sv != nullptr) {
+std::vector<std::shared_ptr<sv_t>> read_sv_list(const std::string& filename, vcf_workers_t& workers) {
+    typedef std::vector<std::shared_ptr<sv_t>> sv_batch_t;
+    std::vector<std::shared_ptr<sv_t>> svs;
+    vcf_reader_t reader(filename, workers);
+    reader.read<sv_batch_t>(
+        [](bcf_hdr_t* hdr, bcf1_t* line, sv_batch_t& batch) {
+            std::shared_ptr<sv_t> sv = bcf_to_sv(hdr, line);
+            if (sv == nullptr) return;
             load_compare_tiebreak_fields(hdr, line, sv.get());
             sv->vcf_entry = bcf_dup(line);
-            svs.push_back(sv);
-        }
-    }
-    bcf_destroy(line);
-    bcf_hdr_destroy(hdr);
-    bcf_close(file);
+            batch.push_back(sv);
+        },
+        [&](sv_batch_t& batch) { svs.insert(svs.end(), batch.begin(), batch.end()); });
     return svs;
 }
 
