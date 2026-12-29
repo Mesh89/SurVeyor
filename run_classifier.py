@@ -10,6 +10,32 @@ import xgboost as xgb
 
 from training_manifest import load_training_set_sha256
 
+HP_DOSAGE_FEATURES = ["HP_HOM_POSTERIOR", "HP_HOM_LOGLIK_DIFF", "HP_EFFECTIVE_DEPTH"]
+
+
+def read_feature_names(model_dir, stage, model):
+    path = os.path.join(model_dir, stage, model + ".features")
+    with open(path) as f:
+        names = f.read().splitlines()
+    if not names or len(set(names)) != len(names) or any(not name for name in names):
+        raise RuntimeError(f"Invalid feature list in {path}.")
+    return names
+
+
+def validate_genotype_features(model_dir):
+    # Extract the GT schema once. Every other stage uses the same ordered base columns.
+    for filename in os.listdir(os.path.join(model_dir, "yes_or_no")):
+        if not filename.endswith(".ubj"):
+            continue
+        model = os.path.splitext(filename)[0]
+        base = read_feature_names(model_dir, "yes_or_no", model)
+        extra = HP_DOSAGE_FEATURES if model == "HP" else []
+        if set(base).intersection(HP_DOSAGE_FEATURES) or read_feature_names(model_dir, "gts", model) != base + extra:
+            raise RuntimeError(f"Unexpected genotype feature schema for {model}. Retrain the model.")
+        for stage in ("eref", "exact"):
+            if os.path.isfile(os.path.join(model_dir, stage, filename)) and read_feature_names(model_dir, stage, model) != base:
+                raise RuntimeError(f"Unexpected {stage} feature schema for {model}.")
+
 
 # models of the DUP records (INS_TO_DUP excluded) covered by the copy number model
 CNU_MODELS = ("DUP", "DUP_LARGE", "DUP_LARGE_NOEXL")
@@ -96,10 +122,11 @@ class Classifier:
             print("Warning: model directory has no training_manifest.json; the output VCF will not identify its training set.")
 
         parse_start_time = timeit.default_timer()
+        validate_genotype_features(model_dir)
         output_dir = os.path.dirname(os.path.abspath(out_vcf))
         with tempfile.TemporaryDirectory(prefix=".surveyor-features-", dir=output_dir) as temp_dir:
             feature_bundle_fname = os.path.join(temp_dir, "features.bin")
-            subprocess.run([Classifier.get_extractor_path(), in_vcf, stats_fname, os.path.join(model_dir, "yes_or_no"), feature_bundle_fname, str(threads)], check=True)
+            subprocess.run([Classifier.get_extractor_path(), in_vcf, stats_fname, os.path.join(model_dir, "gts"), feature_bundle_fname, str(threads)], check=True)
             test_data, test_variant_ids, test_record_keys = Classifier.load_feature_bundle(feature_bundle_fname)
         print("Feature parsing was run in %.2f seconds" % (timeit.default_timer()-parse_start_time))
 
@@ -108,10 +135,12 @@ class Classifier:
         svid_to_epr, svid_to_hopr, svid_to_expr, svid_to_erefa, svid_to_cnu = dict(), dict(), dict(), dict(), dict()
         svid_to_record_key, svid_to_model_name = dict(), dict()
         for model_name in test_data:
+            gt_data = test_data[model_name]
+            base_data = gt_data[:, :-len(HP_DOSAGE_FEATURES)] if model_name == "HP" else gt_data
             model_file = os.path.join(model_dir, "yes_or_no", model_name+'.ubj')
             classifier = xgb.XGBClassifier(n_jobs=threads)
             classifier.load_model(model_file)
-            predictions, eprs = Classifier.predict_with_proba(classifier, test_data[model_name])
+            predictions, eprs = Classifier.predict_with_proba(classifier, base_data)
             for i in range(len(predictions)):
                 svid_to_gt[test_variant_ids[model_name][i]] = predictions[i]
                 svid_to_epr[test_variant_ids[model_name][i]] = eprs[i][1]
@@ -131,17 +160,18 @@ class Classifier:
                     if cnu_features.read().splitlines() != yes_or_no_features.read().splitlines():
                         raise RuntimeError(f"Copy number feature schema mismatch: {cnu_features_file} must match {yes_or_no_features_file} in order.")
                 classifier.load_model(model_file)
-                cnu_probabilities = classifier.predict_proba(test_data[model_name])[:, 1]
+                cnu_probabilities = classifier.predict_proba(base_data)[:, 1]
                 for i in range(len(cnu_probabilities)):
                     svid_to_cnu[test_variant_ids[model_name][i]] = int(cnu_probabilities[i] >= CNU_THRESHOLD)
 
             positive_mask = predictions == 1
-            positive_data = test_data[model_name][positive_mask]
+            positive_gt_data = gt_data[positive_mask]
             positive_variant_ids = test_variant_ids[model_name][positive_mask]
-            if len(positive_data) == 0:
+            if len(positive_gt_data) == 0:
                 continue
             classifier.load_model(os.path.join(model_dir, "gts", model_name+'.ubj'))
-            predictions, hoprs = Classifier.predict_with_proba(classifier, positive_data)
+            predictions, hoprs = Classifier.predict_with_proba(classifier, positive_gt_data)
+            positive_data = positive_gt_data[:, :base_data.shape[1]]
             for i in range(len(predictions)):
                 svid_to_gt[positive_variant_ids[i]] = 2 if predictions[i] == 1 else 1
                 svid_to_hopr[positive_variant_ids[i]] = hoprs[i][1]

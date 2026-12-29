@@ -122,7 +122,10 @@ void write_classifier_vcf(const std::string& input_fname, const std::string& pre
     std::unique_ptr<htsFile, decltype(&hts_close)> out(bcf_open(output_fname.c_str(), "wz"), &hts_close);
     if (out == NULL) throw std::runtime_error("Failed to create " + output_fname + ".");
     if (pool.pool && hts_set_opt(out.get(), HTS_OPT_THREAD_POOL, &pool) != 0) throw std::runtime_error("Failed to enable multithreaded compression for " + output_fname + ".");
-    if (bcf_hdr_write(out.get(), hdr.get()) != 0) throw std::runtime_error("Failed to write the VCF header.");
+    std::unique_ptr<bcf_hdr_t, decltype(&bcf_hdr_destroy)> output_header(bcf_hdr_dup(hdr.get()), &bcf_hdr_destroy);
+    if (!output_header) throw std::runtime_error("Failed to copy classifier header.");
+    bcf_hdr_remove(output_header.get(), BCF_HL_FMT, "SVHPF");
+    if (bcf_hdr_write(out.get(), output_header.get()) != 0) throw std::runtime_error("Failed to write the VCF header.");
     
     int32_t current_rid = -1;
     uint64_t record_idx = 0;
@@ -133,6 +136,9 @@ void write_classifier_vcf(const std::string& input_fname, const std::string& pre
         uint64_t record_key = (uint64_t(uint32_t(record->rid))<<32)|record_idx++;
         auto prediction = predictions.find(record_key);
         if (prediction != predictions.end()) { clear_ml_fields(hdr.get(), record.get()); apply_prediction(hdr.get(), record.get(), prediction->second); }
+        if (bcf_get_fmt(hdr.get(), record.get(), "SVHPF") &&
+            bcf_update_format_char(hdr.get(), record.get(), "SVHPF", nullptr, 0) != 0)
+            throw std::runtime_error("Failed to remove internal HP evidence.");
         if (bcf_write(out.get(), hdr.get(), record.get()) != 0) throw std::runtime_error("Failed to write a VCF record.");
     }
     record.reset();

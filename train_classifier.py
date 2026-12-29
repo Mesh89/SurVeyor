@@ -7,7 +7,7 @@ import tempfile
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from collections import defaultdict
 import xgboost as xgb
-from run_classifier import Classifier, CNU_MODELS
+from run_classifier import Classifier, CNU_MODELS, HP_DOSAGE_FEATURES
 from training_manifest import build_training_manifest, write_training_manifest
 
 cmd_parser = argparse.ArgumentParser(description='Train ML model.')
@@ -128,17 +128,17 @@ def prepare_model(paths, n_features):
     keep = np.flatnonzero(np.isfinite(minimum) & ((minimum != maximum) | missing))
     return keep, np.concatenate(gts), np.concatenate(exact), np.concatenate(cnu)
 
-def fit_stage(classifier, paths, keep, mask, labels):
+def fit_stage(classifier, paths, row_width, keep, mask, labels):
     # Keep sample and row order identical to the concatenated labels.
     with tempfile.TemporaryFile(dir=cmd_args.outdir) as stage:
         offset = 0
         for path in paths:
             with open(path + ".bin", "rb") as source:
                 while True:
-                    values = np.fromfile(source, dtype=np.float32, count=TRAINING_BLOCK_ROWS * len(default_feature_names))
+                    values = np.fromfile(source, dtype=np.float32, count=TRAINING_BLOCK_ROWS * row_width)
                     if not values.size:
                         break
-                    values = values.reshape(-1, len(default_feature_names))
+                    values = values.reshape(-1, row_width)
                     if mask is not None:
                         rows = mask[offset:offset + len(values)]
                         offset += len(values)
@@ -147,8 +147,8 @@ def fit_stage(classifier, paths, keep, mask, labels):
         features = np.memmap(stage, dtype=np.float32, mode="r", shape=(len(labels), len(keep)))
         classifier.fit(features, labels)
 
-def write_extractor_feature_definitions(feature_dir, feature_names):
-    for model_name in MODEL_NAMES:
+def write_extractor_feature_definitions(feature_dir, model_features):
+    for model_name, feature_names in model_features.items():
         with open(os.path.join(feature_dir, model_name + ".features"), "w") as feature_file:
             for feature_name in feature_names:
                 feature_file.write(feature_name + "\n")
@@ -276,13 +276,17 @@ def main(temp_root):
         cross_species=cmd_args.cross_species,
     )
 
-    log(f"Loaded {len(default_feature_names)} default feature names")
+    if default_feature_names[-len(HP_DOSAGE_FEATURES):] != HP_DOSAGE_FEATURES:
+        raise RuntimeError("Rebuild extract_features with the HP dosage features.")
+    base_names = default_feature_names[:-len(HP_DOSAGE_FEATURES)]
+    model_features = {name: default_feature_names if name == "HP" else base_names for name in MODEL_NAMES}
+    log(f"Loaded {len(base_names)} base features and {len(HP_DOSAGE_FEATURES)} HP genotype features")
     n_workers = min(cmd_args.threads, len(training_prefixes))
     extractor_threads = max(1, cmd_args.threads // n_workers)
     log(f"Processing {len(training_prefixes)} training prefixes with {n_workers} worker(s) and {extractor_threads} extractor thread(s) per worker")
     processed_samples = [None] * len(training_prefixes)
     with tempfile.TemporaryDirectory(prefix=".surveyor-training-feature-defs-", dir=cmd_args.outdir) as feature_dir:
-        write_extractor_feature_definitions(feature_dir, default_feature_names)
+        write_extractor_feature_definitions(feature_dir, model_features)
         with ProcessPoolExecutor(max_workers=n_workers) as executor:
             future_to_sample = {
                 executor.submit(process_vcf, prefix, feature_dir, temp_root, extractor_threads, restrict_to_model_name): (sample_index, prefix)
@@ -328,10 +332,15 @@ def main(temp_root):
     for model_name, paths in training_data.items():
         start_time = time.time()
         log(f"Preparing model {model_name} from {len(paths)} samples")
-        keep_indices, gts, exact, cnu = prepare_model(paths, len(default_feature_names))
+        row_width = len(model_features[model_name])
+        keep_indices, gts, exact, cnu = prepare_model(paths, row_width)
+        # Prune base columns as before. Only the HP genotype model gets the dosage suffix.
+        keep_indices = keep_indices[keep_indices < len(base_names)]
+        gt_indices = np.concatenate((keep_indices, np.arange(len(base_names), row_width)))
+        gt_names = [model_features[model_name][i] for i in gt_indices]
         if len(keep_indices) == 0:
             raise RuntimeError(f"Model {model_name} has no usable features after pruning.")
-        features_names = [default_feature_names[i] for i in keep_indices]
+        features_names = [base_names[i] for i in keep_indices]
         if len(gts) == 0:
             raise RuntimeError(f"Model {model_name} has no non-missing training examples.")
 
@@ -346,7 +355,7 @@ def main(temp_root):
         start_time = time.time()
         log(f"Training yes/no classifier for {model_name} on {len(gts)} variants and {len(features_names)} features")
         classifier = make_classifier()
-        fit_stage(classifier, paths, keep_indices, None, training_labels)
+        fit_stage(classifier, paths, row_width, keep_indices, None, training_labels)
         log(f"Finished yes/no classifier for {model_name} in {time.time()-start_time:.1f}s")
 
         importances = classifier.feature_importances_
@@ -374,7 +383,7 @@ def main(temp_root):
         gt_start_time = time.time()
         log(f"Training GT classifier for {model_name} on {len(positive_training_labels)} positive variants")
         classifier = make_classifier()
-        fit_stage(classifier, paths, keep_indices, known_positive_mask, positive_training_labels)
+        fit_stage(classifier, paths, row_width, gt_indices, known_positive_mask, positive_training_labels)
         log(f"Finished GT classifier for {model_name} in {time.time()-gt_start_time:.1f}s")
 
         model_fname = os.path.join(gts_outdir, model_name + ".ubj")
@@ -384,11 +393,11 @@ def main(temp_root):
         importances = classifier.feature_importances_
         indices = np.argsort(importances)[::-1]
         with open(importance_fname, 'w') as f:
-            for i in range(len(features_names)):
-                f.write("%d. %s (%f)\n" % (i + 1, features_names[indices[i]], importances[indices[i]]))
+            for i in range(len(gt_names)):
+                f.write("%d. %s (%f)\n" % (i + 1, gt_names[indices[i]], importances[indices[i]]))
 
         classifier.save_model(model_fname)
-        write_features_file(model_fname, features_names)
+        write_features_file(model_fname, gt_names)
 
         known_het_mask = gt_is_known_het_array(gts)
         eref_training_labels = np.array(
@@ -406,7 +415,7 @@ def main(temp_root):
             eref_start_time = time.time()
             log(f"Training EREFA classifier for {model_name} on {len(eref_training_labels)} heterozygous variants")
             classifier = make_classifier()
-            fit_stage(classifier, paths, keep_indices, known_het_mask, eref_training_labels)
+            fit_stage(classifier, paths, row_width, keep_indices, known_het_mask, eref_training_labels)
             log(f"Finished EREFA classifier for {model_name} in {time.time()-eref_start_time:.1f}s")
 
             importances = classifier.feature_importances_
@@ -437,7 +446,7 @@ def main(temp_root):
 	            
             log(f"Training exact classifier for {model_name} on {len(exact_training_labels)} positive variants ({n_exact} exact, {n_inexact} inexact)")
             classifier = make_classifier()
-            fit_stage(classifier, paths, keep_indices, positive_mask, exact_training_labels)
+            fit_stage(classifier, paths, row_width, keep_indices, positive_mask, exact_training_labels)
             log(f"Finished exact classifier for {model_name} in {time.time()-exact_start_time:.1f}s")
 
             importances = classifier.feature_importances_
@@ -473,7 +482,7 @@ def main(temp_root):
             n_unresolved = np.sum(cnu_training_labels == 1)
             log(f"Training CNU classifier for {model_name} on {len(cnu_training_labels)} positive variants ({n_unresolved} with unresolved copy number)")
             classifier = xgb.XGBClassifier(n_estimators=600, max_depth=6, learning_rate=0.05, subsample=0.8, colsample_bytree=0.6, n_jobs=cmd_args.threads, random_state=0, tree_method='hist')
-            fit_stage(classifier, paths, keep_indices, cnu_mask, cnu_training_labels)
+            fit_stage(classifier, paths, row_width, keep_indices, cnu_mask, cnu_training_labels)
             log(f"Finished CNU classifier for {model_name} in {time.time()-cnu_start_time:.1f}s")
 
             importances = classifier.feature_importances_

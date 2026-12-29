@@ -83,6 +83,7 @@ const std::vector<std::string>& default_feature_names() {
         "OTHER1_SAME_UNIT",
         "OTHER1_POS_DIST", "OTHER2_POS_DIST",
         "SAME_EDIT_FRAC1", "SAME_EDIT_FRAC2", "OAR1OVL_FRAC", "OAR2OVL_FRAC",
+        "HP_HOM_POSTERIOR", "HP_HOM_LOGLIK_DIFF", "HP_EFFECTIVE_DEPTH",
     };
     return names;
 }
@@ -565,6 +566,36 @@ std::pair<double, double> adjacent_hp_strand_features(double side, double alt_fo
     return {total_alt == 0 ? NAN_VALUE : exposed_alt/total_alt, clean_total == 0 ? NAN_VALUE : clean_alt/clean_total};
 }
 
+void add_hp_dosage_features(features_t& features, bcf_hdr_t* hdr, bcf1_t* record) {
+    float hp[3] = {NAN, NAN, NAN};
+    const bcf_fmt_t* field = bcf_get_fmt(hdr, record, "SVHPF");
+    if (field) {
+        if (field->type != BCF_BT_CHAR || field->n < 1 || field->n > 64)
+            throw std::runtime_error("Invalid FORMAT/SVHPF type or size.");
+        // HTSlib can include the trailing NUL in the field length.
+        const int length = field->n - (field->p[field->n - 1] == 0);
+        std::string text(reinterpret_cast<const char*>(field->p), length);
+        if (text != ".") {
+            if (text.find_first_not_of("0123456789.+-eE|") != std::string::npos)
+                throw std::runtime_error("Invalid FORMAT/SVHPF value.");
+            const char* cur = text.c_str();
+            for (int j = 0; j < 3; ++j) {
+                char* end = nullptr;
+                hp[j] = std::strtof(cur, &end);
+                if (end == cur || !std::isfinite(hp[j]) || (j < 2 ? *end != '|' : *end != '\0'))
+                    throw std::runtime_error("Invalid FORMAT/SVHPF triple.");
+                if (j < 2) cur = end + 1;
+            }
+            // The writer requires ten raw reads, each contributing at least half a fragment.
+            if (hp[0] < 0 || hp[0] > 1 || hp[2] < 5)
+                throw std::runtime_error("Out-of-range FORMAT/SVHPF.");
+        }
+    }
+    features["HP_HOM_POSTERIOR"] = hp[0];
+    features["HP_HOM_LOGLIK_DIFF"] = hp[1];
+    features["HP_EFFECTIVE_DEPTH"] = hp[2];
+}
+
 std::vector<double> record_to_features(bcf_hdr_t* hdr, bcf1_t* record, const stats_t& stats, const std::vector<std::string>& feature_names, const std::unordered_map<std::string, std::vector<alt_read_metrics_t>>& alt_reads_by_vid) {
     std::string chrom = bcf_seqname(hdr, record);
     double min_depth = get_stat(stats, "min_depth", chrom), max_depth = get_stat(stats, "max_depth", chrom);
@@ -861,6 +892,7 @@ std::vector<double> record_to_features(bcf_hdr_t* hdr, bcf1_t* record, const sta
     add_consensus_alignment_features(features, hdr, record, "", read_len);
     add_consensus_alignment_features(features, hdr, record, "X", read_len);
     features["HP_RUN_S_NORM"] = get_format_number(hdr, record, "HPRSN", NAN_VALUE);
+    if (model_name == "HP") add_hp_dosage_features(features, hdr, record);
 
     std::vector<double> values;
     values.reserve(feature_names.size());
@@ -988,6 +1020,14 @@ void extract_features(const std::string& vcf_fname, const std::string& stats_fna
     bcf_hdr_t* hdr = bcf_hdr_read(vcf);
     bcf_close(vcf);
     if (hdr == NULL) throw std::runtime_error("Failed to read VCF header from " + vcf_fname + ".");
+    int hp_id = bcf_hdr_id2int(hdr, BCF_DT_ID, "SVHPF");
+    if (bcf_hdr_nsamples(hdr) != 1 || !bcf_hdr_idinfo_exists(hdr, BCF_HL_FMT, hp_id) ||
+        bcf_hdr_id2type(hdr, BCF_HL_FMT, hp_id) != BCF_HT_STR ||
+        bcf_hdr_id2length(hdr, BCF_HL_FMT, hp_id) != BCF_VL_FIXED ||
+        bcf_hdr_id2number(hdr, BCF_HL_FMT, hp_id) != 1) {
+        bcf_hdr_destroy(hdr);
+        throw std::runtime_error("Expected a single-sample VCF with FORMAT/SVHPF (Number=1, Type=String).");
+    }
     for (const char* tag : {"AJU", "RJU"}) {
         int id = bcf_hdr_id2int(hdr, BCF_DT_ID, tag);
         if (!bcf_hdr_idinfo_exists(hdr, BCF_HL_FMT, id)) {
