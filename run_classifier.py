@@ -46,6 +46,9 @@ CNU_MODELS = ("DUP", "DUP_LARGE", "DUP_LARGE_NOEXL")
 # This threshold was selected for the pooled 0.12.3 model.
 CNU_THRESHOLD = 0.25
 
+# One record of the prediction bundle read by write_classifier_vcf.
+PREDICTION_DTYPE = np.dtype([("record_idx", "<u8"), ("gt", "i1"), ("force_missing_ref", "i1"), ("epr", "<f4"), ("hopr", "<f4"), ("expr", "<f4"), ("erefa", "i1"), ("cnu", "i1")])
+
 
 class Classifier:
     def get_extractor_path():
@@ -77,33 +80,48 @@ class Classifier:
             return build_writer_path
         raise RuntimeError("write_classifier_vcf was not found. Build SurVeyor before running run_classifier.py.")
 
-    def load_feature_bundle(feature_bundle_fname):
-        test_data, test_variant_ids, test_record_keys = dict(), dict(), dict()
-        with open(feature_bundle_fname, "rb") as feature_bundle:
-            if feature_bundle.read(8) != b"SVFEAT2\0":
-                raise RuntimeError("Invalid C++ feature bundle.")
-            n_models = struct.unpack("<I", feature_bundle.read(4))[0]
-            for _ in range(n_models):
-                model_name_len = struct.unpack("<I", feature_bundle.read(4))[0]
-                model_name = feature_bundle.read(model_name_len).decode("utf-8")
-                n_variants = struct.unpack("<Q", feature_bundle.read(8))[0]
-                n_features = struct.unpack("<I", feature_bundle.read(4))[0]
-                variant_ids = np.fromfile(feature_bundle, dtype="<u8", count=n_variants)
-                record_keys = np.fromfile(feature_bundle, dtype="<u8", count=n_variants)
-                feature_values = np.fromfile(feature_bundle, dtype="<f8", count=n_variants*n_features).reshape((n_variants, n_features))
-                if n_variants > 0:
-                    test_data[model_name] = feature_values
-                    test_variant_ids[model_name] = variant_ids
-                    test_record_keys[model_name] = record_keys
-        return test_data, test_variant_ids, test_record_keys
+    def read_array(feature_bundle, dtype, shape):
+        values = np.empty(shape, dtype=dtype)
+        if values.size > 0 and feature_bundle.readinto(memoryview(values).cast("B")) != values.nbytes:
+            raise RuntimeError("Truncated C++ feature bundle.")
+        return values
 
-    def write_prediction_bundle(predictions_fname, svid_to_gt, svid_to_epr, svid_to_hopr, svid_to_expr, svid_to_erefa, svid_to_cnu, svid_to_record_key, svid_to_model_name):
+    # Returns the features and the VCF record indexes of the variants of each model.
+    def load_feature_bundle(feature_bundle):
+        data, record_idxs = dict(), dict()
+        if feature_bundle.read(8) != b"SVFEAT3\0":
+            raise RuntimeError("Invalid C++ feature bundle.")
+        n_models = struct.unpack("<I", feature_bundle.read(4))[0]
+        for _ in range(n_models):
+            model_name_len = struct.unpack("<I", feature_bundle.read(4))[0]
+            model_name = feature_bundle.read(model_name_len).decode("utf-8")
+            n_variants = struct.unpack("<Q", feature_bundle.read(8))[0]
+            n_features = struct.unpack("<I", feature_bundle.read(4))[0]
+            if n_variants > 0:
+                record_idxs[model_name] = Classifier.read_array(feature_bundle, "<u8", n_variants)
+                data[model_name] = Classifier.read_array(feature_bundle, "<f8", (n_variants, n_features))
+        return data, record_idxs
+
+    def extract_features(vcf_fname, stats_fname, feature_dir, threads):
+        # Read the features through a pipe, because writing them to disk can take longer than computing them.
+        command = [Classifier.get_extractor_path(), vcf_fname, stats_fname, feature_dir, "/dev/stdout", str(threads)]
+        with subprocess.Popen(command, stdout=subprocess.PIPE, bufsize=1<<20) as extractor:
+            try:
+                data, record_idxs = Classifier.load_feature_bundle(extractor.stdout)
+            except Exception:
+                extractor.stdout.close()
+                if extractor.wait() != 0:
+                    raise subprocess.CalledProcessError(extractor.returncode, command)
+                raise
+        if extractor.returncode != 0:
+            raise subprocess.CalledProcessError(extractor.returncode, command)
+        return data, record_idxs
+
+    def write_prediction_bundle(predictions_fname, predictions):
         with open(predictions_fname, "wb") as predictions_file:
-            predictions_file.write(b"SVPRED2\0")
-            predictions_file.write(struct.pack("<Q", len(svid_to_gt)))
-            for variant_id, gt in svid_to_gt.items():
-                force_missing_ref = int(gt >= 1 and svid_to_model_name[variant_id] in ("DUP_LARGE", "DUP_LARGE_NOEXL", "INS_TO_DUP_LARGE"))
-                predictions_file.write(struct.pack("<Qbbfffbb", svid_to_record_key[variant_id], int(gt), force_missing_ref, float(svid_to_epr[variant_id]), float(svid_to_hopr.get(variant_id, np.nan)), float(svid_to_expr.get(variant_id, np.nan)), int(svid_to_erefa.get(variant_id, -1)), int(svid_to_cnu.get(variant_id, -1))))
+            predictions_file.write(b"SVPRED3\0")
+            predictions_file.write(struct.pack("<Q", len(predictions)))
+            predictions_file.write(predictions.tobytes())
 
     @staticmethod
     def predict_with_proba(classifier, data):
@@ -123,29 +141,25 @@ class Classifier:
 
         parse_start_time = timeit.default_timer()
         validate_genotype_features(model_dir)
-        output_dir = os.path.dirname(os.path.abspath(out_vcf))
-        with tempfile.TemporaryDirectory(prefix=".surveyor-features-", dir=output_dir) as temp_dir:
-            feature_bundle_fname = os.path.join(temp_dir, "features.bin")
-            subprocess.run([Classifier.get_extractor_path(), in_vcf, stats_fname, os.path.join(model_dir, "gts"), feature_bundle_fname, str(threads)], check=True)
-            test_data, test_variant_ids, test_record_keys = Classifier.load_feature_bundle(feature_bundle_fname)
+        test_data, test_record_idxs = Classifier.extract_features(in_vcf, stats_fname, os.path.join(model_dir, "gts"), threads)
         print("Feature parsing was run in %.2f seconds" % (timeit.default_timer()-parse_start_time))
 
         classification_start_time = timeit.default_timer()
-        svid_to_gt = dict()
-        svid_to_epr, svid_to_hopr, svid_to_expr, svid_to_erefa, svid_to_cnu = dict(), dict(), dict(), dict(), dict()
-        svid_to_record_key, svid_to_model_name = dict(), dict()
-        for model_name in test_data:
-            gt_data = test_data[model_name]
+        model_calls = [np.empty(0, dtype=PREDICTION_DTYPE)]
+        for model_name, gt_data in test_data.items():
             base_data = gt_data[:, :-len(HP_DOSAGE_FEATURES)] if model_name == "HP" else gt_data
+            calls = np.zeros(len(gt_data), dtype=PREDICTION_DTYPE)
+            calls["record_idx"] = test_record_idxs[model_name]
+            calls["hopr"] = calls["expr"] = np.nan
+            calls["erefa"] = calls["cnu"] = -1
+            model_calls.append(calls)
+
             model_file = os.path.join(model_dir, "yes_or_no", model_name+'.ubj')
             classifier = xgb.XGBClassifier(n_jobs=threads)
             classifier.load_model(model_file)
             predictions, eprs = Classifier.predict_with_proba(classifier, base_data)
-            for i in range(len(predictions)):
-                svid_to_gt[test_variant_ids[model_name][i]] = predictions[i]
-                svid_to_epr[test_variant_ids[model_name][i]] = eprs[i][1]
-                svid_to_record_key[test_variant_ids[model_name][i]] = test_record_keys[model_name][i]
-                svid_to_model_name[test_variant_ids[model_name][i]] = model_name
+            calls["gt"] = predictions
+            calls["epr"] = eprs[:, 1]
 
             if model_name in CNU_MODELS:
                 model_file = os.path.join(model_dir, "cnu", model_name+'.ubj')
@@ -160,48 +174,37 @@ class Classifier:
                     if cnu_features.read().splitlines() != yes_or_no_features.read().splitlines():
                         raise RuntimeError(f"Copy number feature schema mismatch: {cnu_features_file} must match {yes_or_no_features_file} in order.")
                 classifier.load_model(model_file)
-                cnu_probabilities = classifier.predict_proba(base_data)[:, 1]
-                for i in range(len(cnu_probabilities)):
-                    svid_to_cnu[test_variant_ids[model_name][i]] = int(cnu_probabilities[i] >= CNU_THRESHOLD)
+                calls["cnu"] = classifier.predict_proba(base_data)[:, 1] >= CNU_THRESHOLD
 
-            positive_mask = predictions == 1
-            positive_gt_data = gt_data[positive_mask]
-            positive_variant_ids = test_variant_ids[model_name][positive_mask]
-            if len(positive_gt_data) == 0:
+            positives = np.flatnonzero(predictions == 1)
+            if len(positives) == 0:
                 continue
+            positive_data = base_data[positives]
             classifier.load_model(os.path.join(model_dir, "gts", model_name+'.ubj'))
-            predictions, hoprs = Classifier.predict_with_proba(classifier, positive_gt_data)
-            positive_data = positive_gt_data[:, :base_data.shape[1]]
-            for i in range(len(predictions)):
-                svid_to_gt[positive_variant_ids[i]] = 2 if predictions[i] == 1 else 1
-                svid_to_hopr[positive_variant_ids[i]] = hoprs[i][1]
+            predictions, hoprs = Classifier.predict_with_proba(classifier, gt_data[positives])
+            calls["gt"][positives] = np.where(predictions == 1, 2, 1)
+            calls["hopr"][positives] = hoprs[:, 1]
+            calls["force_missing_ref"][positives] = model_name in ("DUP_LARGE", "DUP_LARGE_NOEXL", "INS_TO_DUP_LARGE")
 
-            het_mask = np.array([svid_to_gt[variant_id] == 1 for variant_id in positive_variant_ids])
-            het_data = positive_data[het_mask]
-            het_variant_ids = positive_variant_ids[het_mask]
-            if len(het_data) > 0:
-                for variant_id in het_variant_ids:
-                    svid_to_erefa[variant_id] = 0
+            het_mask = predictions != 1
+            if het_mask.any():
+                calls["erefa"][positives[het_mask]] = 0
                 model_file = os.path.join(model_dir, "eref", model_name+".ubj")
                 if os.path.exists(model_file):
                     classifier.load_model(model_file)
-                    erefa_predictions = classifier.predict(het_data)
-                    for i in range(len(erefa_predictions)):
-                        svid_to_erefa[het_variant_ids[i]] = int(erefa_predictions[i])
+                    calls["erefa"][positives[het_mask]] = classifier.predict(positive_data[het_mask])
 
             model_file = os.path.join(model_dir, "exact", model_name+".ubj")
             if os.path.exists(model_file):
                 classifier.load_model(model_file)
-                exprs = classifier.predict_proba(positive_data)
-                for i in range(len(positive_variant_ids)):
-                    svid_to_expr[positive_variant_ids[i]] = exprs[i][1]
+                calls["expr"][positives] = classifier.predict_proba(positive_data)[:, 1]
         print("Classification was run in %.2f seconds" % (timeit.default_timer()-classification_start_time))
 
         write_start_time = timeit.default_timer()
         output_dir = os.path.dirname(os.path.abspath(out_vcf))
         with tempfile.TemporaryDirectory(prefix=".surveyor-predictions-", dir=output_dir) as temp_dir:
             predictions_fname = os.path.join(temp_dir, "predictions.bin")
-            Classifier.write_prediction_bundle(predictions_fname, svid_to_gt, svid_to_epr, svid_to_hopr, svid_to_expr, svid_to_erefa, svid_to_cnu, svid_to_record_key, svid_to_model_name)
+            Classifier.write_prediction_bundle(predictions_fname, np.concatenate(model_calls))
             subprocess.run([Classifier.get_writer_path(), in_vcf, predictions_fname, out_vcf, training_set_sha256 if training_set_sha256 is not None else ".", str(threads)], check=True)
         print("VCF writing was run in %.2f seconds" % (timeit.default_timer()-write_start_time))
 

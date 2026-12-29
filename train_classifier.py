@@ -153,15 +153,9 @@ def write_extractor_feature_definitions(feature_dir, model_features):
             for feature_name in feature_names:
                 feature_file.write(feature_name + "\n")
 
-def load_record_ids_by_key(vcf_fname):
-    record_ids = dict()
-    record_idxs = defaultdict(int)
+def load_record_ids(vcf_fname):
     with pysam.VariantFile(vcf_fname) as vcf_reader:
-        for record in vcf_reader.fetch():
-            record_idx = record_idxs[record.rid]
-            record_idxs[record.rid] += 1
-            record_ids[(record.rid << 32) | record_idx] = record.id
-    return record_ids
+        return [record.id for record in vcf_reader.fetch()]
 
 def extract_vcf_features(vcf_fname, stats_fname, gt_labels, feature_dir, temp_dir, extractor_threads, restrict_to_model_name = None):
     start_time = time.time()
@@ -177,18 +171,18 @@ def extract_vcf_features(vcf_fname, stats_fname, gt_labels, feature_dir, temp_di
             log(f"Still extracting features from {vcf_fname} ({time.time()-start_time:.0f}s elapsed)")
     if returncode != 0:
         raise subprocess.CalledProcessError(returncode, command)
-    vcf_training_data, _, record_keys_by_model = Classifier.load_feature_bundle(feature_bundle_fname)
-    record_ids = load_record_ids_by_key(vcf_fname)
+    with open(feature_bundle_fname, "rb") as feature_bundle:
+        vcf_training_data, record_idxs_by_model = Classifier.load_feature_bundle(feature_bundle)
+    record_ids = load_record_ids(vcf_fname)
     vcf_training_gts, vcf_training_exact, vcf_training_cnu = dict(), dict(), dict()
-    for model_name, record_keys in record_keys_by_model.items():
+    for model_name, record_idxs in record_idxs_by_model.items():
         if restrict_to_model_name not in (None, "ALL") and model_name != restrict_to_model_name:
             continue
         model_gts, model_exact, model_cnu = [], [], []
-        for record_key in record_keys:
-            record_key = int(record_key)
-            if record_key not in record_ids:
-                raise RuntimeError(f"Could not match C++ feature row {record_key} to a record in {vcf_fname}")
-            record_id = record_ids[record_key]
+        for record_idx in record_idxs:
+            if record_idx >= len(record_ids):
+                raise RuntimeError(f"Could not match C++ feature row {record_idx} to a record in {vcf_fname}")
+            record_id = record_ids[record_idx]
             label = gt_labels.get(record_id)
             if label is None:
                 raise RuntimeError(f"Missing GT label for record {record_id} in {vcf_fname}")

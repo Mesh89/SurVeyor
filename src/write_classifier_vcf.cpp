@@ -3,15 +3,15 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
-#include <memory>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
+#include <vector>
 
 #include <htslib/vcf.h>
-#include "htslib/thread_pool.h"
+#include "parallel_vcf.h"
 
 struct prediction_t {
+    bool predicted = false;
     int8_t gt;
     bool force_missing_ref;
     float epr, hopr, expr;
@@ -23,24 +23,26 @@ template<class T> void read_value(std::ifstream& in, T& value) {
     if (!in) throw std::runtime_error("Malformed prediction bundle.");
 }
 
-std::unordered_map<uint64_t, prediction_t> load_predictions(const std::string& predictions_fname) {
+// The predictions by the index of their record in the VCF.
+std::vector<prediction_t> load_predictions(const std::string& predictions_fname) {
     std::ifstream in(predictions_fname, std::ios::binary);
     if (!in) throw std::runtime_error("Failed to open " + predictions_fname + ".");
     char magic[8];
     in.read(magic, sizeof(magic));
-    const char expected_magic[8] = {'S', 'V', 'P', 'R', 'E', 'D', '2', '\0'};
+    const char expected_magic[8] = {'S', 'V', 'P', 'R', 'E', 'D', '3', '\0'};
     if (!in || memcmp(magic, expected_magic, sizeof(magic)) != 0) throw std::runtime_error("Invalid prediction bundle.");
     uint64_t n_predictions;
     read_value(in, n_predictions);
-    std::unordered_map<uint64_t, prediction_t> predictions;
-    predictions.reserve(n_predictions);
+    std::vector<prediction_t> predictions;
     for (uint64_t i = 0; i < n_predictions; i++) {
-        uint64_t id;
+        uint64_t record_idx;
         int8_t force_missing_ref;
         prediction_t prediction;
-        read_value(in, id); read_value(in, prediction.gt); read_value(in, force_missing_ref); prediction.force_missing_ref = force_missing_ref;
+        prediction.predicted = true;
+        read_value(in, record_idx); read_value(in, prediction.gt); read_value(in, force_missing_ref); prediction.force_missing_ref = force_missing_ref;
         read_value(in, prediction.epr); read_value(in, prediction.hopr); read_value(in, prediction.expr); read_value(in, prediction.erefa); read_value(in, prediction.cnu);
-        predictions[id] = prediction;
+        if (record_idx >= predictions.size()) predictions.resize(record_idx+1);
+        predictions[record_idx] = prediction;
     }
     return predictions;
 }
@@ -102,51 +104,30 @@ void apply_prediction(bcf_hdr_t* hdr, bcf1_t* record, const prediction_t& predic
 }
 
 void write_classifier_vcf(const std::string& input_fname, const std::string& predictions_fname, const std::string& output_fname, const std::string& training_set_sha256, int n_threads) {
-    htsThreadPool pool = {NULL, 0};
-    if (n_threads > 1) {
-        pool.pool = hts_tpool_init(n_threads - 1);
-        if (pool.pool == NULL) throw std::runtime_error("Failed to create the shared VCF thread pool.");
-    }
-    std::unique_ptr<hts_tpool, decltype(&hts_tpool_destroy)> pool_guard(pool.pool, &hts_tpool_destroy);
-    std::unordered_map<uint64_t, prediction_t> predictions = load_predictions(predictions_fname);
-    
-    std::unique_ptr<htsFile, decltype(&hts_close)> in(bcf_open(input_fname.c_str(), "r"), &hts_close);
-    if (in == NULL) throw std::runtime_error("Failed to open " + input_fname + ".");
-    if (pool.pool && hts_set_opt(in.get(), HTS_OPT_THREAD_POOL, &pool) != 0) throw std::runtime_error("Failed to enable multithreaded decompression for " + input_fname + ".");
-    
-    std::unique_ptr<bcf_hdr_t, decltype(&bcf_hdr_destroy)> hdr(bcf_hdr_read(in.get()), &bcf_hdr_destroy);
-    if (hdr == NULL) throw std::runtime_error("Failed to read the header from " + input_fname + ".");
-    if (bcf_hdr_nsamples(hdr.get()) != 1) throw std::runtime_error("The classifier VCF writer requires exactly one sample.");
-    update_header(hdr.get(), training_set_sha256);
-    
-    std::unique_ptr<htsFile, decltype(&hts_close)> out(bcf_open(output_fname.c_str(), "wz"), &hts_close);
-    if (out == NULL) throw std::runtime_error("Failed to create " + output_fname + ".");
-    if (pool.pool && hts_set_opt(out.get(), HTS_OPT_THREAD_POOL, &pool) != 0) throw std::runtime_error("Failed to enable multithreaded compression for " + output_fname + ".");
-    std::unique_ptr<bcf_hdr_t, decltype(&bcf_hdr_destroy)> output_header(bcf_hdr_dup(hdr.get()), &bcf_hdr_destroy);
+    std::vector<prediction_t> predictions = load_predictions(predictions_fname);
+
+    vcf_workers_t workers(n_threads);
+    vcf_reader_t reader(input_fname, workers);
+    bcf_hdr_t* hdr = reader.hdr.get();
+    if (bcf_hdr_nsamples(hdr) != 1) throw std::runtime_error("The classifier VCF writer requires exactly one sample.");
+    update_header(hdr, training_set_sha256);
+
+    vcf_hdr_ptr_t output_header(bcf_hdr_dup(hdr), &bcf_hdr_destroy);
     if (!output_header) throw std::runtime_error("Failed to copy classifier header.");
     bcf_hdr_remove(output_header.get(), BCF_HL_FMT, "SVHPF");
-    if (bcf_hdr_write(out.get(), output_header.get()) != 0) throw std::runtime_error("Failed to write the VCF header.");
-    
-    int32_t current_rid = -1;
-    uint64_t record_idx = 0;
-    std::unique_ptr<bcf1_t, decltype(&bcf_destroy)> record(bcf_init(), &bcf_destroy);
-    if (record == NULL) throw std::runtime_error("Failed to allocate a VCF record.");
-    while (bcf_read(in.get(), hdr.get(), record.get()) == 0) {
-        if (record->rid != current_rid) { current_rid = record->rid; record_idx = 0; }
-        uint64_t record_key = (uint64_t(uint32_t(record->rid))<<32)|record_idx++;
-        auto prediction = predictions.find(record_key);
-        if (prediction != predictions.end()) { clear_ml_fields(hdr.get(), record.get()); apply_prediction(hdr.get(), record.get(), prediction->second); }
-        if (bcf_get_fmt(hdr.get(), record.get(), "SVHPF") &&
-            bcf_update_format_char(hdr.get(), record.get(), "SVHPF", nullptr, 0) != 0)
-            throw std::runtime_error("Failed to remove internal HP evidence.");
-        if (bcf_write(out.get(), hdr.get(), record.get()) != 0) throw std::runtime_error("Failed to write a VCF record.");
-    }
-    record.reset();
-    int in_close_result = hts_close(in.release()), out_close_result = hts_close(out.release());
-    hdr.reset();
-
-    if (in_close_result != 0) throw std::runtime_error("Failed to finalize reading " + input_fname + ".");
-    if (out_close_result != 0) throw std::runtime_error("Failed to finalize " + output_fname + ".");
+    vcf_writer_t writer(output_fname, output_header.get(), workers);
+    reader.read_indexed<vcf_lines_t>(
+        [&](bcf_hdr_t*, bcf1_t* record, size_t record_idx, vcf_lines_t& lines) {
+            if (record_idx < predictions.size() && predictions[record_idx].predicted) {
+                clear_ml_fields(hdr, record);
+                apply_prediction(hdr, record, predictions[record_idx]);
+            }
+            if (bcf_get_fmt(hdr, record, "SVHPF") && bcf_update_format_char(hdr, record, "SVHPF", nullptr, 0) != 0)
+                throw std::runtime_error("Failed to remove internal HP evidence.");
+            lines.add(hdr, record);
+        },
+        [&](vcf_lines_t& lines) { writer.write(lines); });
+    writer.close();
 }
 
 int main(int argc, char** argv) {

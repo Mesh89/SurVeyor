@@ -1,29 +1,22 @@
 #include <algorithm>
-#include <cerrno>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
 #include <fstream>
-#include <future>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <map>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
-#include <unistd.h>
 
 #include <htslib/vcf.h>
-#include <htslib/synced_bcf_reader.h>
-#include <htslib/tbx.h>
-#include "../libs/cptl_stl.h"
+#include "parallel_vcf.h"
 
 const double NAN_VALUE = std::numeric_limits<double>::quiet_NaN();
 const int GENOTYPE_CONSENSUS_EXTENSION = 500;
@@ -119,9 +112,7 @@ struct selected_alt_read_metrics_t {
 };
 
 struct model_data_t {
-    std::vector<std::string> feature_names;
-    std::vector<uint64_t> variant_ids;
-    std::vector<uint64_t> record_keys;
+    std::vector<uint64_t> record_idxs; // positions of the records in the VCF
     std::vector<double> values;
 };
 
@@ -493,18 +484,6 @@ void add_consensus_alignment_features(features_t& features, bcf_hdr_t* hdr, bcf1
     features[prefix+"ASSC2_IA_RATIO"] = (assc2[0]+assc2[1])/std::max(1.0, asscia2[0]+asscia2[1]);
     features[prefix+"ASSC1_IA_DIFF"] = (asscia1[0]+asscia1[1]-assc1[0]-assc1[1])/std::max(1.0, ass1[0]+ass1[1]);
     features[prefix+"ASSC2_IA_DIFF"] = (asscia2[0]+asscia2[1]-assc2[0]-assc2[1])/std::max(1.0, ass2[0]+ass2[1]);
-}
-
-uint64_t fnv1a(const std::string& value) {
-    uint64_t hash = 14695981039346656037ULL;
-    for (unsigned char c : value) hash = (hash^c)*1099511628211ULL;
-    return hash;
-}
-
-uint64_t generate_id(bcf_hdr_t* hdr, bcf1_t* record, const std::string& model_name) {
-    std::ostringstream key;
-    key << bcf_seqname(hdr, record) << ':' << record_pos(record) << '-' << record_stop(record) << ':' << get_svtype(hdr, record) << ':' << get_svlen(hdr, record) << ':' << get_svinsseq(hdr, record) << ':' << get_info_string(hdr, record, "AUX_SNPS") << ':' << get_info_string(hdr, record, "AUX_INDELS") << ':' << (record->d.id == NULL ? "." : record->d.id) << ':' << model_name;
-    return fnv1a(key.str());
 }
 
 selected_alt_read_metrics_t select_alt_read_metrics_for_oar_vids(bcf_hdr_t* hdr, bcf1_t* record, const char* key, int bp_idx, const std::unordered_map<std::string, std::vector<alt_read_metrics_t>>& alt_reads_by_vid) {
@@ -904,10 +883,10 @@ std::vector<double> record_to_features(bcf_hdr_t* hdr, bcf1_t* record, const sta
     return values;
 }
 
-std::map<std::string, model_data_t> load_model_features(const std::string& model_stage_dir) {
+std::map<std::string, std::vector<std::string>> load_model_features(const std::string& model_stage_dir) {
     DIR* dir = opendir(model_stage_dir.c_str());
     if (dir == NULL) throw std::runtime_error("Failed to open model directory " + model_stage_dir + ".");
-    std::map<std::string, model_data_t> models;
+    std::map<std::string, std::vector<std::string>> models;
     dirent* entry;
     while ((entry = readdir(dir)) != NULL) {
         std::string fname = entry->d_name;
@@ -916,167 +895,116 @@ std::map<std::string, model_data_t> load_model_features(const std::string& model
         std::ifstream in(model_stage_dir+"/"+fname);
         if (!in) { closedir(dir); throw std::runtime_error("Failed to open " + model_stage_dir+"/"+fname + "."); }
         std::string feature_name;
-        while (std::getline(in, feature_name)) if (!feature_name.empty()) models[model_name].feature_names.push_back(feature_name);
+        while (std::getline(in, feature_name)) if (!feature_name.empty()) models[model_name].push_back(feature_name);
     }
     closedir(dir);
     if (models.empty()) throw std::runtime_error("No .features files found in " + model_stage_dir + ".");
     return models;
 }
 
-bcf_srs_t* open_region_reader(const std::string& vcf_fname, const std::string& chrom) {
-    bcf_srs_t* reader = bcf_sr_init();
-    bcf_sr_set_opt(reader, BCF_SR_REQUIRE_IDX);
-    std::string region = "{"+chrom+"}";
-    if (bcf_sr_set_regions(reader, region.c_str(), 0) < 0 || !bcf_sr_add_reader(reader, vcf_fname.c_str())) {
-        std::string error = bcf_sr_strerror(reader->errnum);
-        bcf_sr_destroy(reader);
-        throw std::runtime_error("Failed to open " + vcf_fname + " for chromosome " + chrom + ": " + error + ".");
-    }
-    return reader;
+typedef std::unordered_map<std::string, std::vector<alt_read_metrics_t>> alt_reads_by_vid_t;
+
+alt_read_metrics_t get_alt_read_metrics(bcf_hdr_t* hdr, bcf1_t* record, double orr_weight, int read_len) {
+    bcf_unpack(record, BCF_UN_ALL);
+    double alt_factor = get_format_number(hdr, record, "HPAF", 1.0), ref_factor = get_format_number(hdr, record, "HPRF", 1.0);
+    double ar1 = get_count_number(hdr, record, "AR1", alt_factor, 0), ar2 = get_count_number(hdr, record, "AR2", alt_factor, ar1);
+    double rr1 = get_count_number(hdr, record, "RR1", ref_factor, 0), rr2 = get_count_number(hdr, record, "RR2", ref_factor, rr1), rr1c = get_count_number(hdr, record, "RR1C", ref_factor, 0), rr2c = get_count_number(hdr, record, "RR2C", ref_factor, rr1c), rr1e = get_count_number(hdr, record, "RR1E", ref_factor, 0), rr2e = get_count_number(hdr, record, "RR2E", ref_factor, rr1e);
+    double ar1c = get_count_number(hdr, record, "AR1C", alt_factor, 0), ar2c = get_count_number(hdr, record, "AR2C", alt_factor, ar1c), ar1chq = get_count_number(hdr, record, "AR1CHQ", alt_factor, 0), ar2chq = get_count_number(hdr, record, "AR2CHQ", alt_factor, ar1chq), ar1e = get_count_number(hdr, record, "AR1E", alt_factor, 0), ar2e = get_count_number(hdr, record, "AR2E", alt_factor, ar1e);
+    double oar1 = get_format_number(hdr, record, "OAR1", 0), oar1c = get_format_number(hdr, record, "OAR1C", 0), oar1e = get_format_number(hdr, record, "OAR1E", 0);
+    double orr1 = get_format_number(hdr, record, "ORR1", 0), orr1c = get_format_number(hdr, record, "ORR1C", 0), orr1e = get_format_number(hdr, record, "ORR1E", 0);
+    bool has_oar2 = has_format(hdr, record, "OAR2"), has_orr2 = has_format(hdr, record, "ORR2");
+    double oar2 = has_oar2 ? get_format_number(hdr, record, "OAR2", 0) : oar1, oar2c = has_oar2 ? get_format_number(hdr, record, "OAR2C", 0) : oar1c, oar2e = has_oar2 ? get_format_number(hdr, record, "OAR2E", 0) : oar1e;
+    double orr2 = has_orr2 ? get_format_number(hdr, record, "ORR2", 0) : orr1, orr2c = has_orr2 ? get_format_number(hdr, record, "ORR2C", 0) : orr1c, orr2e = has_orr2 ? get_format_number(hdr, record, "ORR2E", 0) : orr1e;
+    auto ar1cmhqspan = normalise_mate_coverage_spans(get_count_numbers(hdr, record, "AR1CMHQSPAN", alt_factor, {0, 0}), ar1chq, read_len);
+    return {ar1, ar2, ar1c, ar2c, ar1chq, ar2chq, ar1e, ar2e, gt_as_homopolymer(hdr, record), bcf_seqname(hdr, record), record->pos, record_stop(record), rr1+oar1-orr1*orr_weight, rr2+oar2-orr2*orr_weight, rr1c+oar1c-orr1c*orr_weight, rr2c+oar2c-orr2c*orr_weight, rr1e+oar1e-orr1e*orr_weight, rr2e+oar2e-orr2e*orr_weight, consensus_alt_ref_score_diff_to_len(hdr, record, "X"), has_extension_evidence(hdr, record), consensus_alt_ref_score_diff_to_len(hdr, record, ""), has_assembly_evidence(hdr, record), get_indel_repeat_unit(hdr, record), alt_read_fraction(ar1, rr1), ar1cmhqspan};
 }
 
-std::unordered_map<std::string, std::vector<alt_read_metrics_t>> load_alt_read_metrics(const std::string& vcf_fname, const std::string& chrom, int read_len) {
-    bcf_srs_t* reader = open_region_reader(vcf_fname, chrom);
-    bcf_hdr_t* hdr = reader->readers[0].header;
-    double orr_weight = has_legacy_orr_counts(hdr) ? 0 : 1;
-    std::unordered_map<std::string, std::vector<alt_read_metrics_t>> alt_reads_by_vid;
-    while (bcf_sr_next_line(reader)) {
-        bcf1_t* record = bcf_sr_get_line(reader, 0);
-        bcf_unpack(record, BCF_UN_ALL);
-        double alt_factor = get_format_number(hdr, record, "HPAF", 1.0), ref_factor = get_format_number(hdr, record, "HPRF", 1.0);
-        double ar1 = get_count_number(hdr, record, "AR1", alt_factor, 0), ar2 = get_count_number(hdr, record, "AR2", alt_factor, ar1);
-        double rr1 = get_count_number(hdr, record, "RR1", ref_factor, 0), rr2 = get_count_number(hdr, record, "RR2", ref_factor, rr1), rr1c = get_count_number(hdr, record, "RR1C", ref_factor, 0), rr2c = get_count_number(hdr, record, "RR2C", ref_factor, rr1c), rr1e = get_count_number(hdr, record, "RR1E", ref_factor, 0), rr2e = get_count_number(hdr, record, "RR2E", ref_factor, rr1e);
-        double ar1c = get_count_number(hdr, record, "AR1C", alt_factor, 0), ar2c = get_count_number(hdr, record, "AR2C", alt_factor, ar1c), ar1chq = get_count_number(hdr, record, "AR1CHQ", alt_factor, 0), ar2chq = get_count_number(hdr, record, "AR2CHQ", alt_factor, ar1chq), ar1e = get_count_number(hdr, record, "AR1E", alt_factor, 0), ar2e = get_count_number(hdr, record, "AR2E", alt_factor, ar1e);
-        double oar1 = get_format_number(hdr, record, "OAR1", 0), oar1c = get_format_number(hdr, record, "OAR1C", 0), oar1e = get_format_number(hdr, record, "OAR1E", 0);
-        double orr1 = get_format_number(hdr, record, "ORR1", 0), orr1c = get_format_number(hdr, record, "ORR1C", 0), orr1e = get_format_number(hdr, record, "ORR1E", 0);
-        bool has_oar2 = has_format(hdr, record, "OAR2"), has_orr2 = has_format(hdr, record, "ORR2");
-        double oar2 = has_oar2 ? get_format_number(hdr, record, "OAR2", 0) : oar1, oar2c = has_oar2 ? get_format_number(hdr, record, "OAR2C", 0) : oar1c, oar2e = has_oar2 ? get_format_number(hdr, record, "OAR2E", 0) : oar1e;
-        double orr2 = has_orr2 ? get_format_number(hdr, record, "ORR2", 0) : orr1, orr2c = has_orr2 ? get_format_number(hdr, record, "ORR2C", 0) : orr1c, orr2e = has_orr2 ? get_format_number(hdr, record, "ORR2E", 0) : orr1e;
-        std::string id = record->d.id == NULL ? "." : record->d.id;
-        auto ar1cmhqspan = normalise_mate_coverage_spans(get_count_numbers(hdr, record, "AR1CMHQSPAN", alt_factor, {0, 0}), ar1chq, read_len);
-        alt_reads_by_vid[normalize_sv_id(id)].push_back({ar1, ar2, ar1c, ar2c, ar1chq, ar2chq, ar1e, ar2e, gt_as_homopolymer(hdr, record), bcf_seqname(hdr, record), record->pos, record_stop(record), rr1+oar1-orr1*orr_weight, rr2+oar2-orr2*orr_weight, rr1c+oar1c-orr1c*orr_weight, rr2c+oar2c-orr2c*orr_weight, rr1e+oar1e-orr1e*orr_weight, rr2e+oar2e-orr2e*orr_weight, consensus_alt_ref_score_diff_to_len(hdr, record, "X"), has_extension_evidence(hdr, record), consensus_alt_ref_score_diff_to_len(hdr, record, ""), has_assembly_evidence(hdr, record), get_indel_repeat_unit(hdr, record), alt_read_fraction(ar1, rr1), ar1cmhqspan});
-    }
-    bcf_sr_destroy(reader);
-    return alt_reads_by_vid;
-}
-
-std::map<std::string, model_data_t> process_chrom(const std::string& vcf_fname, const std::string& chrom, const stats_t& stats, const std::map<std::string, model_data_t>& model_definitions) {
-    std::unordered_map<std::string, std::vector<alt_read_metrics_t>> alt_reads_by_vid = load_alt_read_metrics(vcf_fname, chrom, get_stat(stats, "read_len", "."));
-    std::map<std::string, model_data_t> models = model_definitions;
-    bcf_srs_t* reader = open_region_reader(vcf_fname, chrom);
-    bcf_hdr_t* hdr = reader->readers[0].header;
-    uint64_t record_idx = 0;
-    while (bcf_sr_next_line(reader)) {
-        bcf1_t* record = bcf_sr_get_line(reader, 0);
-        bcf_unpack(record, BCF_UN_ALL);
-        uint64_t record_key = (uint64_t(uint32_t(record->rid))<<32)|record_idx++;
-        if (get_svtype(hdr, record).find("INV") == 0) continue;
-        std::string model_name = get_model_name(hdr, record, get_stat(stats, "max_is", chrom), get_stat(stats, "read_len", chrom));
-        auto model_it = models.find(model_name);
-        if (model_it == models.end()) { bcf_sr_destroy(reader); throw std::runtime_error("No .features file found for model " + model_name + "."); }
-        std::vector<double> values = record_to_features(hdr, record, stats, model_it->second.feature_names, alt_reads_by_vid);
-        model_it->second.variant_ids.push_back(generate_id(hdr, record, model_name));
-        model_it->second.record_keys.push_back(record_key);
-        model_it->second.values.insert(model_it->second.values.end(), values.begin(), values.end());
-    }
-    bcf_sr_destroy(reader);
-    return models;
-}
-
-bool file_exists(const std::string& fname) {
-    std::ifstream in(fname, std::ios::binary);
-    return in.good();
-}
-
-tbx_t* load_or_build_index(const std::string& vcf_fname, int n_threads) {
-    bool index_exists = file_exists(vcf_fname+".csi") || file_exists(vcf_fname+".tbi");
-    tbx_t* index = index_exists ? tbx_index_load(vcf_fname.c_str()) : NULL;
-    if (index != NULL) return index;
-
-    std::cerr << (index_exists ? "Rebuilding unusable index for " : "Building index for ") << vcf_fname << ".\n";
-    std::string index_fname = vcf_fname+".csi";
-    std::string temp_index_fname = index_fname+".tmp."+std::to_string((long long)getpid());
-    int result = tbx_index_build3(vcf_fname.c_str(), temp_index_fname.c_str(), 14, n_threads, &tbx_conf_vcf);
-    if (result != 0) {
-        std::remove(temp_index_fname.c_str());
-        if (result == -2) throw std::runtime_error("Cannot index " + vcf_fname + ": the VCF is not BGZF-compressed.");
-        throw std::runtime_error("Failed to build an index for " + vcf_fname + ". Ensure that the VCF is coordinate-sorted and its directory is writable.");
-    }
-    if (std::rename(temp_index_fname.c_str(), index_fname.c_str()) != 0) {
-        int rename_error = errno;
-        std::remove(temp_index_fname.c_str());
-        index = tbx_index_load(vcf_fname.c_str());
-        if (index != NULL) return index;
-        throw std::runtime_error("Failed to install the index for " + vcf_fname + ": " + std::strerror(rename_error) + ".");
-    }
-    index = tbx_index_load(vcf_fname.c_str());
-    if (index == NULL) throw std::runtime_error("Built an index for " + vcf_fname + " but failed to load it.");
-    return index;
+// Returns the metrics of the records of each contig by variant ID.
+std::vector<alt_reads_by_vid_t> load_alt_read_metrics(const std::string& vcf_fname, int read_len, vcf_workers_t& workers) {
+    struct vid_metrics_t {
+        int rid;
+        std::string vid;
+        alt_read_metrics_t metrics;
+    };
+    vcf_reader_t reader(vcf_fname, workers);
+    const double orr_weight = has_legacy_orr_counts(reader.hdr.get()) ? 0 : 1;
+    std::vector<alt_reads_by_vid_t> alt_reads;
+    reader.read<std::vector<vid_metrics_t>>(
+        [&](bcf_hdr_t* hdr, bcf1_t* record, std::vector<vid_metrics_t>& batch) {
+            alt_read_metrics_t metrics = get_alt_read_metrics(hdr, record, orr_weight, read_len);
+            batch.push_back({record->rid, normalize_sv_id(record->d.id == NULL ? "." : record->d.id), std::move(metrics)});
+        },
+        [&](std::vector<vid_metrics_t>& batch) {
+            for (vid_metrics_t& vid_metrics : batch) {
+                if (vid_metrics.rid >= alt_reads.size()) alt_reads.resize(vid_metrics.rid+1);
+                alt_reads[vid_metrics.rid][vid_metrics.vid].push_back(std::move(vid_metrics.metrics));
+            }
+        });
+    return alt_reads;
 }
 
 void extract_features(const std::string& vcf_fname, const std::string& stats_fname, const std::string& model_stage_dir, const std::string& output_fname, int n_threads) {
-    htsFile* vcf = bcf_open(vcf_fname.c_str(), "r");
-    if (vcf == NULL) throw std::runtime_error("Failed to open " + vcf_fname + ".");
-    bcf_hdr_t* hdr = bcf_hdr_read(vcf);
-    bcf_close(vcf);
-    if (hdr == NULL) throw std::runtime_error("Failed to read VCF header from " + vcf_fname + ".");
+    vcf_workers_t workers(n_threads);
+    vcf_reader_t reader(vcf_fname, workers);
+    const bcf_hdr_t* hdr = reader.hdr.get();
     int hp_id = bcf_hdr_id2int(hdr, BCF_DT_ID, "SVHPF");
     if (bcf_hdr_nsamples(hdr) != 1 || !bcf_hdr_idinfo_exists(hdr, BCF_HL_FMT, hp_id) ||
         bcf_hdr_id2type(hdr, BCF_HL_FMT, hp_id) != BCF_HT_STR ||
         bcf_hdr_id2length(hdr, BCF_HL_FMT, hp_id) != BCF_VL_FIXED ||
         bcf_hdr_id2number(hdr, BCF_HL_FMT, hp_id) != 1) {
-        bcf_hdr_destroy(hdr);
         throw std::runtime_error("Expected a single-sample VCF with FORMAT/SVHPF (Number=1, Type=String).");
     }
     for (const char* tag : {"AJU", "RJU"}) {
         int id = bcf_hdr_id2int(hdr, BCF_DT_ID, tag);
-        if (!bcf_hdr_idinfo_exists(hdr, BCF_HL_FMT, id)) {
-            bcf_hdr_destroy(hdr);
-            throw std::runtime_error(std::string("Input VCF header lacks FORMAT/") + tag + ".");
-        }
+        if (!bcf_hdr_idinfo_exists(hdr, BCF_HL_FMT, id)) throw std::runtime_error(std::string("Input VCF header lacks FORMAT/") + tag + ".");
     }
-    bcf_hdr_destroy(hdr);
     stats_t stats = load_stats(stats_fname);
-    const std::map<std::string, model_data_t> model_definitions = load_model_features(model_stage_dir);
-    std::map<std::string, model_data_t> models = model_definitions;
-    tbx_t* index = load_or_build_index(vcf_fname, n_threads);
-    std::vector<std::string> chroms;
-    int nseq = 0;
-    const char** seqnames = tbx_seqnames(index, &nseq);
-    for (int rid = 0; rid < nseq; rid++) chroms.push_back(seqnames[rid]);
-    free(seqnames);
-    tbx_destroy(index);
-    ctpl::thread_pool pool(n_threads);
-    std::vector<std::future<std::map<std::string, model_data_t>>> futures;
-    for (const std::string& chrom : chroms) futures.push_back(pool.push([&, chrom](int) { return process_chrom(vcf_fname, chrom, stats, model_definitions); }));
-    for (std::future<std::map<std::string, model_data_t>>& future : futures) {
-        std::map<std::string, model_data_t> chrom_models = future.get();
-        for (auto& model_entry : chrom_models) {
-            model_data_t& dest = models.at(model_entry.first);
-            model_data_t& src = model_entry.second;
-            dest.variant_ids.insert(dest.variant_ids.end(), src.variant_ids.begin(), src.variant_ids.end());
-            dest.record_keys.insert(dest.record_keys.end(), src.record_keys.begin(), src.record_keys.end());
-            dest.values.insert(dest.values.end(), src.values.begin(), src.values.end());
-        }
-    }
+    const std::map<std::string, std::vector<std::string>> model_features = load_model_features(model_stage_dir);
+    const std::vector<alt_reads_by_vid_t> alt_reads = load_alt_read_metrics(vcf_fname, get_stat(stats, "read_len", "."), workers);
+
+    typedef std::map<std::string, model_data_t> model_batch_t;
+    std::vector<model_batch_t> batches;
+    std::map<std::string, uint64_t> n_variants_by_model;
+    reader.read_indexed<model_batch_t>(
+        [&](bcf_hdr_t* hdr, bcf1_t* record, size_t record_idx, model_batch_t& batch) {
+            bcf_unpack(record, BCF_UN_ALL);
+            if (get_svtype(hdr, record).find("INV") == 0) return;
+            std::string chrom = bcf_seqname(hdr, record);
+            std::string model_name = get_model_name(hdr, record, get_stat(stats, "max_is", chrom), get_stat(stats, "read_len", chrom));
+            auto model_it = model_features.find(model_name);
+            if (model_it == model_features.end()) throw std::runtime_error("No .features file found for model " + model_name + ".");
+            std::vector<double> values = record_to_features(hdr, record, stats, model_it->second, alt_reads[record->rid]);
+            model_data_t& model = batch[model_name];
+            model.record_idxs.push_back(record_idx);
+            model.values.insert(model.values.end(), values.begin(), values.end());
+        },
+        [&](model_batch_t& batch) {
+            for (const auto& model_entry : batch) n_variants_by_model[model_entry.first] += model_entry.second.record_idxs.size();
+            batches.push_back(std::move(batch));
+        });
 
     std::ofstream out(output_fname, std::ios::binary);
     if (!out) throw std::runtime_error("Failed to create " + output_fname + ".");
-    const char magic[8] = {'S', 'V', 'F', 'E', 'A', 'T', '2', '\0'};
+    const char magic[8] = {'S', 'V', 'F', 'E', 'A', 'T', '3', '\0'};
     out.write(magic, sizeof(magic));
-    uint32_t n_models = models.size();
+    uint32_t n_models = model_features.size();
     out.write((char*)&n_models, sizeof(n_models));
-    for (const auto& model_entry : models) {
-        const std::string& model_name = model_entry.first;
-        const model_data_t& model = model_entry.second;
-        uint32_t name_len = model_name.size(), n_features = model.feature_names.size();
-        uint64_t n_variants = model.variant_ids.size();
+    for (const auto& features_entry : model_features) {
+        const std::string& model_name = features_entry.first;
+        uint32_t name_len = model_name.size(), n_features = features_entry.second.size();
+        uint64_t n_variants = n_variants_by_model[model_name];
         out.write((char*)&name_len, sizeof(name_len)); out.write(model_name.data(), name_len);
         out.write((char*)&n_variants, sizeof(n_variants)); out.write((char*)&n_features, sizeof(n_features));
-        if (n_variants > 0) out.write((char*)model.variant_ids.data(), n_variants*sizeof(uint64_t));
-        if (n_variants > 0) out.write((char*)model.record_keys.data(), n_variants*sizeof(uint64_t));
-        if (!model.values.empty()) out.write((char*)model.values.data(), model.values.size()*sizeof(double));
+        for (const model_batch_t& batch : batches) {
+            auto model = batch.find(model_name);
+            if (model != batch.end()) out.write((char*)model->second.record_idxs.data(), model->second.record_idxs.size()*sizeof(uint64_t));
+        }
+        for (const model_batch_t& batch : batches) {
+            auto model = batch.find(model_name);
+            if (model != batch.end()) out.write((char*)model->second.values.data(), model->second.values.size()*sizeof(double));
+        }
     }
+    out.close();
     if (!out) throw std::runtime_error("Failed while writing " + output_fname + ".");
 }
 
