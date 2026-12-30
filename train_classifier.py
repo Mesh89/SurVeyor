@@ -172,7 +172,7 @@ def extract_vcf_features(vcf_fname, stats_fname, gt_labels, feature_dir, temp_di
     if returncode != 0:
         raise subprocess.CalledProcessError(returncode, command)
     with open(feature_bundle_fname, "rb") as feature_bundle:
-        vcf_training_data, record_idxs_by_model = Classifier.load_feature_bundle(feature_bundle)
+        vcf_training_data, record_idxs_by_model, _ = Classifier.load_feature_bundle(feature_bundle)
     record_ids = load_record_ids(vcf_fname)
     vcf_training_gts, vcf_training_exact, vcf_training_cnu = dict(), dict(), dict()
     for model_name, record_idxs in record_idxs_by_model.items():

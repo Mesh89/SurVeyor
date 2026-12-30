@@ -112,6 +112,7 @@ struct selected_alt_read_metrics_t {
 };
 
 struct model_data_t {
+    std::vector<int64_t> loci; // Interleaved contig IDs and positions, separate from model inputs.
     std::vector<uint64_t> record_idxs; // positions of the records in the VCF
     std::vector<double> values;
 };
@@ -976,6 +977,8 @@ void extract_features(const std::string& vcf_fname, const std::string& stats_fna
             std::vector<double> values = record_to_features(hdr, record, stats, model_it->second, alt_reads[record->rid]);
             model_data_t& model = batch[model_name];
             model.record_idxs.push_back(record_idx);
+            model.loci.push_back(record->rid);
+            model.loci.push_back(record->pos);
             model.values.insert(model.values.end(), values.begin(), values.end());
         },
         [&](model_batch_t& batch) {
@@ -983,9 +986,11 @@ void extract_features(const std::string& vcf_fname, const std::string& stats_fna
             batches.push_back(std::move(batch));
         });
 
-    std::ofstream out(output_fname, std::ios::binary);
+    std::ofstream file;
+    if (output_fname != "/dev/stdout") file.open(output_fname, std::ios::binary);
+    std::ostream& out = output_fname == "/dev/stdout" ? std::cout : file;
     if (!out) throw std::runtime_error("Failed to create " + output_fname + ".");
-    const char magic[8] = {'S', 'V', 'F', 'E', 'A', 'T', '3', '\0'};
+    const char magic[8] = {'S', 'V', 'F', 'E', 'A', 'T', '5', '\0'};
     out.write(magic, sizeof(magic));
     uint32_t n_models = model_features.size();
     out.write((char*)&n_models, sizeof(n_models));
@@ -1001,10 +1006,15 @@ void extract_features(const std::string& vcf_fname, const std::string& stats_fna
         }
         for (const model_batch_t& batch : batches) {
             auto model = batch.find(model_name);
+            if (model != batch.end()) out.write((char*)model->second.loci.data(), model->second.loci.size()*sizeof(int64_t));
+        }
+        for (const model_batch_t& batch : batches) {
+            auto model = batch.find(model_name);
             if (model != batch.end()) out.write((char*)model->second.values.data(), model->second.values.size()*sizeof(double));
         }
     }
-    out.close();
+    if (file.is_open()) file.close();
+    else out.flush();
     if (!out) throw std::runtime_error("Failed while writing " + output_fname + ".");
 }
 

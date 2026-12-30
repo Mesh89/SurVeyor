@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import struct
 import subprocess
@@ -86,10 +87,10 @@ class Classifier:
             raise RuntimeError("Truncated C++ feature bundle.")
         return values
 
-    # Returns the features and the VCF record indexes of the variants of each model.
+    # Return features, VCF record indexes and coordinates in the same row order.
     def load_feature_bundle(feature_bundle):
-        data, record_idxs = dict(), dict()
-        if feature_bundle.read(8) != b"SVFEAT3\0":
+        data, record_idxs, loci = dict(), dict(), dict()
+        if feature_bundle.read(8) != b"SVFEAT5\0":
             raise RuntimeError("Invalid C++ feature bundle.")
         n_models = struct.unpack("<I", feature_bundle.read(4))[0]
         for _ in range(n_models):
@@ -99,15 +100,16 @@ class Classifier:
             n_features = struct.unpack("<I", feature_bundle.read(4))[0]
             if n_variants > 0:
                 record_idxs[model_name] = Classifier.read_array(feature_bundle, "<u8", n_variants)
+                loci[model_name] = Classifier.read_array(feature_bundle, "<i8", (n_variants, 2))
                 data[model_name] = Classifier.read_array(feature_bundle, "<f8", (n_variants, n_features))
-        return data, record_idxs
+        return data, record_idxs, loci
 
     def extract_features(vcf_fname, stats_fname, feature_dir, threads):
         # Read the features through a pipe, because writing them to disk can take longer than computing them.
         command = [Classifier.get_extractor_path(), vcf_fname, stats_fname, feature_dir, "/dev/stdout", str(threads)]
         with subprocess.Popen(command, stdout=subprocess.PIPE, bufsize=1<<20) as extractor:
             try:
-                data, record_idxs = Classifier.load_feature_bundle(extractor.stdout)
+                data, record_idxs, loci = Classifier.load_feature_bundle(extractor.stdout)
             except Exception:
                 extractor.stdout.close()
                 if extractor.wait() != 0:
@@ -115,7 +117,7 @@ class Classifier:
                 raise
         if extractor.returncode != 0:
             raise subprocess.CalledProcessError(extractor.returncode, command)
-        return data, record_idxs
+        return data, record_idxs, loci
 
     def write_prediction_bundle(predictions_fname, predictions):
         with open(predictions_fname, "wb") as predictions_file:
@@ -124,9 +126,66 @@ class Classifier:
             predictions_file.write(predictions.tobytes())
 
     @staticmethod
-    def predict_with_proba(classifier, data):
+    def hopr_margins(loci, other_loci, epr, hopr, posterior, base_score):
+        if not 0 < base_score < 1:
+            raise RuntimeError("Invalid HP base score.")
+        supported = ~np.isnan(posterior)
+        valid = (posterior >= 0) & (posterior <= 1) & (hopr >= 0) & (hopr <= 1) & (epr > .5) & (epr <= 1)
+        if np.any(supported & ~valid):
+            raise RuntimeError("Invalid HP probability.")
+
+        # All positive calls can exclude an anchor, including ties and unsupported HP calls.
+        chrom, pos = np.concatenate((loci, other_loci)).T
+        order = np.lexsort((pos, chrom))
+        left, right = order[:-1], order[1:]
+        close = (chrom[left] == chrom[right]) & (pos[right]-pos[left] <= 50)
+        isolated = np.ones(len(order), dtype=bool)
+        isolated[left[close]] = isolated[right[close]] = False
+        anchors = isolated[:len(loci)] & supported & (epr >= np.float32(.99))
+
+        # A finite shift leaves probabilities of zero and one fixed.
+        probs = hopr[anchors].astype(np.float64)
+        target = posterior[anchors].sum() - np.count_nonzero(probs == 1)
+        probs = probs[(probs > 0) & (probs < 1)]
+        margins = np.full(len(loci), np.nan, dtype=np.float32)
+        shift = 0.
+        if probs.sum() < target < len(probs):
+            # Match the sum of shifted HOPRs to the posterior sum on isolated anchors.
+            odds = (1-probs)/probs
+            lo, hi = 0., 1.
+            while (1/(1+odds*np.exp(-hi))).sum() < target:
+                hi *= 2
+            for _ in range(45):
+                shift = (lo+hi)/2
+                if (1/(1+odds*np.exp(-shift))).sum() < target:
+                    lo = shift
+                else:
+                    hi = shift
+            # XGBoost replaces its intercept when a base margin is supplied.
+            margins[supported] = np.log(base_score/(1-base_score)) + shift
+        print(f"HOPR calibration: {anchors.sum()} anchors, log-odds shift {shift:.12g}")
+        return margins
+
+    @staticmethod
+    def predict_hp(classifier, data, loci, other_loci, epr):
+        if classifier.objective != "binary:logistic" or classifier.n_classes_ != 2:
+            raise RuntimeError("HP calibration requires a binary logistic genotype model.")
+        predictions, probas = Classifier.predict_with_proba(classifier, data)
+        config = json.loads(classifier.get_booster().save_config())
+        base_score = float(config["learner"]["learner_model_param"]["base_score"].strip("[]"))
+        posterior = data[:, -len(HP_DOSAGE_FEATURES)]
+        margins = Classifier.hopr_margins(loci, other_loci, epr, probas[:, 1], posterior, base_score)
+        # Only rescore supported positives. EREFA must use the resulting genotypes.
+        rows = np.flatnonzero(np.isfinite(margins))
+        for start in range(0, len(rows), 32768):
+            batch = rows[start:start+32768]
+            predictions[batch], probas[batch] = Classifier.predict_with_proba(classifier, data[batch], margins[batch])
+        return predictions, probas
+
+    @staticmethod
+    def predict_with_proba(classifier, data, base_margin=None):
         if classifier.objective == "binary:logistic" and classifier.n_classes_ == 2:
-            probas = classifier.predict_proba(data)
+            probas = classifier.predict_proba(data) if base_margin is None else classifier.predict_proba(data, base_margin=base_margin)
             predictions = np.zeros(probas.shape[0], dtype=int)
             predictions[probas[:, 1] > 0.5] = 1
             return (predictions, probas)
@@ -141,12 +200,15 @@ class Classifier:
 
         parse_start_time = timeit.default_timer()
         validate_genotype_features(model_dir)
-        test_data, test_record_idxs = Classifier.extract_features(in_vcf, stats_fname, os.path.join(model_dir, "gts"), threads)
+        test_data, test_record_idxs, loci = Classifier.extract_features(in_vcf, stats_fname, os.path.join(model_dir, "gts"), threads)
         print("Feature parsing was run in %.2f seconds" % (timeit.default_timer()-parse_start_time))
 
         classification_start_time = timeit.default_timer()
         model_calls = [np.empty(0, dtype=PREDICTION_DTYPE)]
-        for model_name, gt_data in test_data.items():
+        # Classify HP last so isolation accounts for positives of every model.
+        other_loci = [np.empty((0, 2), dtype=np.int64)]
+        for model_name in sorted(test_data, key=lambda name: name == "HP"):
+            gt_data = test_data[model_name]
             base_data = gt_data[:, :-len(HP_DOSAGE_FEATURES)] if model_name == "HP" else gt_data
             calls = np.zeros(len(gt_data), dtype=PREDICTION_DTYPE)
             calls["record_idx"] = test_record_idxs[model_name]
@@ -179,9 +241,15 @@ class Classifier:
             positives = np.flatnonzero(predictions == 1)
             if len(positives) == 0:
                 continue
-            positive_data = base_data[positives]
             classifier.load_model(os.path.join(model_dir, "gts", model_name+'.ubj'))
-            predictions, hoprs = Classifier.predict_with_proba(classifier, gt_data[positives])
+            positive_gt_data = gt_data[positives]
+            if model_name == "HP":
+                predictions, hoprs = Classifier.predict_hp(classifier, positive_gt_data, loci[model_name][positives],
+                                                           np.concatenate(other_loci), calls["epr"][positives])
+            else:
+                other_loci.append(loci[model_name][positives])
+                predictions, hoprs = Classifier.predict_with_proba(classifier, positive_gt_data)
+            positive_data = positive_gt_data[:, :base_data.shape[1]]
             calls["gt"][positives] = np.where(predictions == 1, 2, 1)
             calls["hopr"][positives] = hoprs[:, 1]
             calls["force_missing_ref"][positives] = model_name in ("DUP_LARGE", "DUP_LARGE_NOEXL", "INS_TO_DUP_LARGE")
