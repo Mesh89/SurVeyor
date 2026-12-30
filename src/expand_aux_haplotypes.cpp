@@ -3,6 +3,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -79,6 +80,11 @@ std::string upper_window(const char* chr_seq, hts_pos_t begin, hts_pos_t end) {
     return sequence;
 }
 
+// In a 4-letter alphabet, strstr is several times faster than std::string::find, which stops at every occurrence of the first base.
+bool has_substring(const std::string& sequence, const std::string& pattern) {
+    return strstr(sequence.c_str(), pattern.c_str()) != nullptr;
+}
+
 std::vector<std::string> atom_signatures(const std::string& haplotype, int begin, int end, const std::string& other, const std::string* other2 = nullptr) {
     std::vector<std::pair<int, int>> intervals;
     if (end-begin+20 > 120) {
@@ -93,7 +99,7 @@ std::vector<std::string> atom_signatures(const std::string& haplotype, int begin
         for (int flank = 10; flank <= 75; flank += 5) {
             if (interval.first < flank || interval.second+flank > haplotype.size()) break;
             std::string signature = haplotype.substr(interval.first-flank, interval.second-interval.first+2*flank);
-            if (other.find(signature) == std::string::npos && (!other2 || other2->find(signature) == std::string::npos)) {
+            if (!has_substring(other, signature) && (!other2 || !has_substring(*other2, signature))) {
                 signatures.push_back(std::move(signature));
                 break;
             }
@@ -113,12 +119,12 @@ void paired_signatures(const std::string& seq_a, int a_begin, int a_end, const s
         for (const auto& interval : intervals_a) {
             if (interval.first < flank || interval.second+flank > seq_a.size()) return;
             std::string signature = seq_a.substr(interval.first-flank, interval.second-interval.first+2*flank);
-            if (seq_b.find(signature) == std::string::npos && (!other_a2 || other_a2->find(signature) == std::string::npos)) signatures_a.push_back(std::move(signature));
+            if (!has_substring(seq_b, signature) && (!other_a2 || !has_substring(*other_a2, signature))) signatures_a.push_back(std::move(signature));
         }
         for (const auto& interval : intervals_b) {
             if (interval.first < flank || interval.second+flank > seq_b.size()) return;
             std::string signature = seq_b.substr(interval.first-flank, interval.second-interval.first+2*flank);
-            if (seq_a.find(signature) == std::string::npos && (!other_b2 || other_b2->find(signature) == std::string::npos)) signatures_b.push_back(std::move(signature));
+            if (!has_substring(seq_a, signature) && (!other_b2 || !has_substring(*other_b2, signature))) signatures_b.push_back(std::move(signature));
         }
         if (signatures_a.size() == intervals_a.size() && signatures_b.size() == intervals_b.size()) {
             out_a = std::move(signatures_a);
@@ -168,9 +174,9 @@ bool atom_is_contradicted(const aux_haplotype_t& haplotype, const allele_edit_t&
     int atom_reads = 0;
     std::unordered_map<std::string, std::array<bool, 3>> pair_flags;
     for (const auto& read : reads) {
-        bool carries_main = std::any_of(atom_main_signatures.begin(), atom_main_signatures.end(), [&](const std::string& signature) { return read.second.find(signature) != std::string::npos; });
-        bool carries_atom = std::any_of(signatures.begin(), signatures.end(), [&](const std::string& signature) { return read.second.find(signature) != std::string::npos; });
-        bool carries_alt = std::any_of(anti_signatures.begin(), anti_signatures.end(), [&](const std::string& signature) { return read.second.find(signature) != std::string::npos; });
+        bool carries_main = std::any_of(atom_main_signatures.begin(), atom_main_signatures.end(), [&](const std::string& signature) { return has_substring(read.second, signature); });
+        bool carries_atom = std::any_of(signatures.begin(), signatures.end(), [&](const std::string& signature) { return has_substring(read.second, signature); });
+        bool carries_alt = std::any_of(anti_signatures.begin(), anti_signatures.end(), [&](const std::string& signature) { return has_substring(read.second, signature); });
         atom_reads += carries_atom;
         auto& flags = pair_flags[read.first];
         flags[0] = flags[0] || carries_main;
