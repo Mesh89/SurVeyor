@@ -202,6 +202,7 @@ int main(int argc, char* argv[]) {
             futures.push_back(std::async(std::launch::async, [&, worker] { mates.flush(worker, evidence_logger, stats, config); }));
     }
     for (auto& future : futures) future.get();
+    evidence_logger.close();
 
     for (int contig_id = 0; contig_id < contig_map.size(); contig_id++) {
         if (svs_by_contig[contig_id].empty()) continue;

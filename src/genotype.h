@@ -6,7 +6,6 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
-#include <list>
 #include <limits>
 #include <map>
 #include <memory>
@@ -18,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "htslib/bgzf.h"
 #include "htslib/sam.h"
 #include "../libs/ssw_selected.h"
 #include "extend_1sr_consensus.h"
@@ -495,79 +495,119 @@ std::string read_name_with_suffix(bam1_t* read) {
     return std::string(bam_get_qname(read)) + ((is_first_read(read)) ? "/1" : "/2");
 }
 
+// Compressed text file to which many threads add lines.
+class evidence_file_t {
+    static const size_t MAX_PENDING_BYTES = 1<<20;
+    std::string fname, pending;
+    std::mutex pending_mtx, file_mtx;
+
+    void append(const std::string& lines) {
+        std::lock_guard<std::mutex> lock(file_mtx);
+        BGZF* file = bgzf_open(fname.c_str(), "a1");
+        if (!file) throw std::runtime_error("Unable to open file " + fname + ".");
+        bool written = bgzf_write(file, lines.data(), lines.length()) == ssize_t(lines.length());
+        if (bgzf_close(file) != 0 || !written) throw std::runtime_error("Failed to write " + fname + ".");
+    }
+
+public:
+    explicit evidence_file_t(const std::string& fname) : fname(fname) {}
+
+    void add(const std::string& lines) {
+        std::string full;
+        {
+            std::lock_guard<std::mutex> lock(pending_mtx);
+            pending += lines;
+            if (pending.length() < MAX_PENDING_BYTES) return;
+            full.swap(pending);
+        }
+        append(full);
+    }
+
+    void close() {
+        if (!pending.empty()) append(pending);
+        pending.clear();
+    }
+};
+
+// Reads a compressed text file as a stream.
+class evidence_istream_t : private std::streambuf, public std::istream {
+    std::string fname;
+    std::unique_ptr<BGZF, int(*)(BGZF*)> file;
+    std::vector<char> buffer;
+
+    int underflow() override {
+        ssize_t len = bgzf_read(file.get(), buffer.data(), buffer.size());
+        if (len < 0) throw std::runtime_error("Failed to read " + fname + ".");
+        if (len == 0) return EOF;
+        setg(buffer.data(), buffer.data(), buffer.data()+len);
+        return (unsigned char) buffer[0];
+    }
+
+public:
+    explicit evidence_istream_t(const std::string& fname) : std::istream(static_cast<std::streambuf*>(this)), fname(fname), file(bgzf_open(fname.c_str(), "r"), &bgzf_close), buffer(1<<16) {
+        if (!file) throw std::runtime_error("Unable to open file " + fname + ".");
+        exceptions(std::ios::badbit); // Let the errors of underflow through.
+    }
+};
+
 struct evidence_logger_t {
 
-    static const size_t MAX_OPEN_READ_ASSOCIATION_FILES = 64;
     std::string alt_reads_association_dir;
     const contig_map_t& contig_map;
-    std::unordered_map<std::string, std::unique_ptr<std::ofstream>> alt_reads_to_sv_associations;
-    std::list<std::string> alt_reads_association_lru;
-    std::unordered_map<std::string, std::list<std::string>::iterator> alt_reads_association_lru_iters;
+    std::unordered_map<std::string, std::unique_ptr<evidence_file_t>> files;
     std::mutex mtx;
 
     evidence_logger_t(const std::string& alt_reads_association_dir, const contig_map_t& contig_map) : alt_reads_association_dir(alt_reads_association_dir), contig_map(contig_map) {}
 
-    std::ofstream& get_reads_association_file(const std::string& chr, const std::string& suffix) {
-        std::string file_key = chr + suffix;
-        auto file_it = alt_reads_to_sv_associations.find(file_key);
-        if (file_it != alt_reads_to_sv_associations.end()) {
-            alt_reads_association_lru.erase(alt_reads_association_lru_iters[file_key]);
-            alt_reads_association_lru.push_front(file_key);
-            alt_reads_association_lru_iters[file_key] = alt_reads_association_lru.begin();
-            return *file_it->second;
-        }
-        if (alt_reads_to_sv_associations.size() == MAX_OPEN_READ_ASSOCIATION_FILES) {
-            const std::string& evicted_chr = alt_reads_association_lru.back();
-            alt_reads_to_sv_associations.erase(evicted_chr);
-            alt_reads_association_lru_iters.erase(evicted_chr);
-            alt_reads_association_lru.pop_back();
-        }
+    evidence_file_t& get_reads_association_file(const std::string& chr, const std::string& suffix) {
         // Use contig numbers because contig names may contain characters forbidden in filenames.
-        std::unique_ptr<std::ofstream> file(new std::ofstream(alt_reads_association_dir + "/" + std::to_string(contig_map.name_to_id.at(chr)) + suffix + ".txt", std::ios::app));
-        if (!*file) throw std::runtime_error("Unable to open read association file for " + file_key + ".");
-        std::ofstream& file_ref = *file;
-        alt_reads_to_sv_associations.emplace(file_key, std::move(file));
-        alt_reads_association_lru.push_front(file_key);
-        alt_reads_association_lru_iters[file_key] = alt_reads_association_lru.begin();
-        return file_ref;
+        std::string fname = alt_reads_association_dir + "/" + std::to_string(contig_map.name_to_id.at(chr)) + suffix + ".txt.gz";
+        std::lock_guard<std::mutex> lock(mtx);
+        std::unique_ptr<evidence_file_t>& file = files[fname];
+        if (!file) file.reset(new evidence_file_t(fname));
+        return *file;
+    }
+
+    void close() {
+        for (auto& file : files) file.second->close();
     }
 
     void log_reads_associations(const std::string& chr, std::string sv_id, int bp_n, std::vector<std::shared_ptr<bam1_t>>& reads, std::vector<int>& scores, std::vector<int>& positions, int alt_idx = -1) {
         if (reads.empty()) return;
-        std::lock_guard<std::mutex> lock(mtx);
-        std::ofstream& alt_reads_to_sv_associations = get_reads_association_file(chr, ".alt");
+        std::ostringstream alt_reads_to_sv_associations;
         for (size_t i = 0; i < reads.size(); i++) {
             alt_reads_to_sv_associations << sv_id << " " << bp_n << " " << read_name_with_suffix(reads[i].get()) << " " << scores[i] << " " << positions[i] << " " << alt_idx << '\n';
         }
+        get_reads_association_file(chr, ".alt").add(alt_reads_to_sv_associations.str());
     }
     void log_reads_associations(const std::string& chr, std::string sv_id, int bp_n, std::vector<bp_support_read_t>& reads, std::vector<int>& scores, std::vector<int>& positions, int alt_idx = -1) {
         if (reads.empty()) return;
-        std::lock_guard<std::mutex> lock(mtx);
-        std::ofstream& alt_reads_to_sv_associations = get_reads_association_file(chr, ".alt");
+        std::ostringstream alt_reads_to_sv_associations;
         for (size_t i = 0; i < reads.size(); i++) {
             alt_reads_to_sv_associations << sv_id << " " << bp_n << " " << read_name_with_suffix(reads[i]) << " " << scores[i] << " " << positions[i] << " " << alt_idx << '\n';
         }
+        get_reads_association_file(chr, ".alt").add(alt_reads_to_sv_associations.str());
     }
 
     void log_ref_reads_associations(const std::string& chr, const std::string& sv_id, int bp_n, const std::vector<std::shared_ptr<bam1_t>>& reads) {
         if (reads.empty()) return;
-        std::lock_guard<std::mutex> lock(mtx);
-        std::ofstream& ref_reads_to_sv_associations = get_reads_association_file(chr, ".ref");
+        std::ostringstream ref_reads_to_sv_associations;
         for (const std::shared_ptr<bam1_t>& read : reads) ref_reads_to_sv_associations << read_name_with_suffix(read.get()) << " " << sv_id << " " << bp_n << '\n';
+        get_reads_association_file(chr, ".ref").add(ref_reads_to_sv_associations.str());
     }
 
     void log_ref_reads_associations(const std::string& chr, const std::string& sv_id, int bp_n, const std::vector<bp_support_read_t>& reads) {
         if (reads.empty()) return;
-        std::lock_guard<std::mutex> lock(mtx);
-        std::ofstream& ref_reads_to_sv_associations = get_reads_association_file(chr, ".ref");
+        std::ostringstream ref_reads_to_sv_associations;
         for (const bp_support_read_t& read : reads) ref_reads_to_sv_associations << read_name_with_suffix(read) << " " << sv_id << " " << bp_n << '\n';
+        get_reads_association_file(chr, ".ref").add(ref_reads_to_sv_associations.str());
     }
 
     void log_er_reads_associations(const std::string& chr, const std::string& sv_id, const std::vector<std::string>& read_names) {
         if (read_names.empty()) return;
-        std::lock_guard<std::mutex> lock(mtx);
-        std::ofstream& er_reads_to_sv_associations = get_reads_association_file(chr, ".er");
+        std::ostringstream er_reads_to_sv_associations;
         for (const std::string& read_name : read_names) er_reads_to_sv_associations << read_name << " " << sv_id << '\n';
+        get_reads_association_file(chr, ".er").add(er_reads_to_sv_associations.str());
     }
 
     evidence_logger_t(const evidence_logger_t&) = delete;
@@ -740,20 +780,17 @@ struct evidence_map_t {
         int bp, score, pos, alt_idx;
 
         if (!ref_reads_association_fname.empty()) {
-            std::ifstream ref_reads_association_fin(ref_reads_association_fname);
-            if (!ref_reads_association_fin) throw std::runtime_error("Unable to open file " + ref_reads_association_fname + ".");
+            evidence_istream_t ref_reads_association_fin(ref_reads_association_fname);
             while (ref_reads_association_fin >> read_name >> sv_id >> bp) read_ref_associations[read_name].push_back(read_ref_association_t(sv_by_exact_id.at(sv_id), bp));
         }
 
         if (!er_reads_association_fname.empty()) {
-            std::ifstream er_reads_association_fin(er_reads_association_fname);
-            if (!er_reads_association_fin) throw std::runtime_error("Unable to open file " + er_reads_association_fname + ".");
+            evidence_istream_t er_reads_association_fin(er_reads_association_fname);
             while (er_reads_association_fin >> read_name >> sv_id) read_er_associations[read_name].push_back(sv_by_exact_id.at(sv_id));
         }
 
         if (alt_reads_association_fname.empty()) return;
-        std::ifstream alt_reads_association_fin(alt_reads_association_fname);
-        if (!alt_reads_association_fin) throw std::runtime_error("Unable to open file " + alt_reads_association_fname + ".");
+        evidence_istream_t alt_reads_association_fin(alt_reads_association_fname);
 
         struct best_assoc_t {
             bool passes_min_epr;
