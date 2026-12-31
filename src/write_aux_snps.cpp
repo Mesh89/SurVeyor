@@ -493,10 +493,9 @@ void process_variants(const std::string& chrom, char* chr_seq, bcf_hdr_t* in_vcf
         bcf_get_info_string(in_vcf_hdr, b, "AUX_INDELS", (void**) &s_data, &len);
         if (len > 0 && !is_expanded_aux_indel_record(b)) {
             bcf_unpack(b, BCF_UN_ALL);
-            std::istringstream ss(s_data);;
+            std::istringstream ss(s_data);
             std::string indel_str;
-            int i = 0;
-            while (variants.hpid_counts[parent_hpid] == 1 && std::getline(ss, indel_str, ',')) {
+            for (size_t i = 0; variants.hpid_counts[parent_hpid] == 1 && std::getline(ss, indel_str, ','); ++i) {
                 std::stringstream indel_ss(indel_str);
                 std::string start_str, end_str, ins_seq;
                 std::getline(indel_ss, start_str, ':');
@@ -504,15 +503,10 @@ void process_variants(const std::string& chrom, char* chr_seq, bcf_hdr_t* in_vcf
                 std::getline(indel_ss, ins_seq, ':');
                 hts_pos_t start = std::stoll(start_str)-1;
                 hts_pos_t end = std::stoll(end_str)-1;
-                std::shared_ptr<sv_t> indel;
-                if (start == end) {
-                    // insertion
-                    indel = std::make_shared<insertion_t>(chrom, start, end, ins_seq, nullptr, nullptr, nullptr, nullptr);
-                } else {
-                    // deletion
-                    indel = std::make_shared<deletion_t>(chrom, start, end, ins_seq, nullptr, nullptr, nullptr, nullptr);
-                }
-                indel->id = std::string(b->d.id) + ".INDEL." + std::to_string(i++);
+                auto indel = make_indel_atom(chrom, start, end, ins_seq);
+                // As in expand_aux_haplotypes, skip context-only replacements without renumbering later edits.
+                if (indel->svtype() == "RPL") continue;
+                indel->id = std::string(b->d.id) + ".INDEL." + std::to_string(i);
                 indel->hpid = parent_hpid;
                 std::vector<int> gt = get_bcf_gt(in_vcf_hdr, b);
                 indel->sample_info.gt = gt;
