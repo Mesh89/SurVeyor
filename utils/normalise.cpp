@@ -75,7 +75,7 @@ int main(int argc, char* argv[]) {
 			if ((sv->svtype() == "DEL" || sv->svtype() == "INS") && max_indel_size(sv) < min_indel_size) return;
 
 			// TODO: Handle left alignment moving variants outside JUNCTION_REMAP_REF_RANGE.
-			haplotype_normalization::left_align(sv, chr_seq);
+			haplotype_normalization::left_align_haplotype(sv, chr_seq);
 			canonicalize_aux(sv);
 			vcf_record_ptr_t vcf_record_norm(bcf_init(), &bcf_destroy);
 			sv2bcf(hdr, vcf_record_norm.get(), sv.get(), chr_seq);

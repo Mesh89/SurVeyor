@@ -676,11 +676,10 @@ char base_with_aux_snps(const std::shared_ptr<sv_t>& sv, const char* chr_seq, ht
 	return chr_seq[pos];
 }
 
-void left_align_del(std::shared_ptr<sv_t> sv, const char* chr_seq) {
+void left_align_del(std::shared_ptr<sv_t> sv, const char* chr_seq, hts_pos_t limit) {
 
 	if (!sv->ins_seq.empty()) return;
 
-	hts_pos_t limit = 0; // we cannot left-align past this position
 	for (std::shared_ptr<sv_t> indel : sv->aux_indels) {
 		if (indel->end <= sv->start) {
 			limit = std::max(limit, indel->end);
@@ -715,22 +714,20 @@ void left_align_dup(std::shared_ptr<sv_t> sv, const char* chr_seq) {
 	}
 }
 
-void left_align_ins(std::shared_ptr<sv_t> sv, const char* chr_seq) {
-
+void left_align_ins(std::shared_ptr<sv_t> sv, const char* chr_seq, hts_pos_t limit) {
 	if (sv->ins_seq.empty()) return;
-	if (!sv->aux_indels.empty()) return; // this may be complicated, let us skip for now
 
 	if (sv->start == sv->end) {
-		while (sv->start > 0) {
+		// Find the rotation before moving the payload, even in a long tandem repeat.
+		size_t offset = sv->ins_seq.size();
+		while (sv->start > limit) {
 			char base = base_with_aux_snps(sv, chr_seq, sv->start);
-			if (toupper(base) != toupper(sv->ins_seq[sv->ins_seq.length()-1])) break;
-			for (int i = sv->ins_seq.length()-1; i >= 1; i--) {
-				sv->ins_seq[i] = sv->ins_seq[i-1];
-			}
-			sv->ins_seq[0] = toupper(base);
+			if (toupper(base) != toupper(sv->ins_seq[offset-1])) break;
+			if (--offset == 0) offset = sv->ins_seq.size();
 			sv->start--;
 			sv->end--;
 		}
+		std::rotate(sv->ins_seq.begin(), sv->ins_seq.begin()+offset, sv->ins_seq.end());
 	}
 
 	// delete snps that fall within the deleted region
@@ -739,15 +736,50 @@ void left_align_ins(std::shared_ptr<sv_t> sv, const char* chr_seq) {
 }
 
 
-void left_align(std::shared_ptr<sv_t> sv, const char* chr_seq) {
+void left_align(std::shared_ptr<sv_t> sv, const char* chr_seq, hts_pos_t limit = 0) {
 	if (sv->imprecise) return;
 	std::string svtype = sv->svtype();
 	if (svtype == "DEL") {
-		left_align_del(sv, chr_seq);
+		left_align_del(sv, chr_seq, limit);
 	} else if (svtype == "DUP") {
 		left_align_dup(sv, chr_seq);
 	} else if (svtype == "INS") {
-		left_align_ins(sv, chr_seq);
+		left_align_ins(sv, chr_seq, limit);
+	}
+}
+
+// Run after decomposition, before either merge. Preserve which edit is primary.
+void left_align_haplotype(const std::shared_ptr<sv_t>& sv, const char* chr_seq) {
+	if (sv->imprecise) return;
+	const std::string type = sv->svtype();
+	if (sv->aux_indels.empty() && (type != "DEL" || sv->aux_snps.empty())) return left_align(sv, chr_seq);
+	if (type != "DEL" && type != "INS" && type != "RPL") return;
+
+	auto indels = sv->aux_indels;
+	indels.push_back(sv);
+	std::sort(indels.begin(), indels.end(), aux_indel_haplotype_order);
+	const sv_t* previous = nullptr;
+	for (const auto& indel : indels) {
+		// Only shift across unedited reference. Keep a base between an
+		// insertion and its neighbor to avoid coincident insertions or a
+		// new DEL+INS that merge_adjacent_main_indel would fold on re-entry.
+		hts_pos_t limit = previous ? previous->end : 0;
+		if (previous && (previous->start == previous->end || indel->start == indel->end)) ++limit;
+		if (indel == sv && type == "DEL") {
+			// The primary deletion can absorb a matching SNP. Removing it
+			// can expose another repeat at the right edge of the deletion.
+			size_t snps_before;
+			do {
+				snps_before = sv->aux_snps.size();
+				left_align_del(sv, chr_seq, limit);
+			} while (sv->aux_snps.size() < snps_before);
+		} else if (!indel->incomplete_ins_seq()) {
+			for (const auto& snp : sv->aux_snps) {
+				if (snp.pos <= indel->start) limit = std::max(limit, snp.pos);
+			}
+			left_align(indel, chr_seq, limit);
+		}
+		previous = indel.get();
 	}
 }
 
