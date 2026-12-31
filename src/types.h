@@ -583,6 +583,17 @@ struct replacement_t : sv_t {
     hts_pos_t svsize() { return end - start; }
 };
 
+// AUX_INDELS stores an anchor, an end and a payload, without a type tag.
+// Use the same net length rule as adjacent deletion/insertion CIGAR operations.
+inline std::shared_ptr<sv_t> make_indel_atom(const std::string& chr, hts_pos_t start, hts_pos_t end, const std::string& alt) {
+    hts_pos_t span = end-start;
+    if (span == 0 || hts_pos_t(alt.size()) > span)
+        return std::make_shared<insertion_t>(chr, start, end, alt, nullptr, nullptr, nullptr, nullptr);
+    if (hts_pos_t(alt.size()) < span)
+        return std::make_shared<deletion_t>(chr, start, end, alt, nullptr, nullptr, nullptr, nullptr);
+    return std::make_shared<replacement_t>(chr, start, end, alt, nullptr, nullptr, nullptr, nullptr);
+}
+
 struct breakend_t : sv_t {
     bool left_facing;
     std::shared_ptr<consensus_t> leftmost_consensus, rightmost_consensus;

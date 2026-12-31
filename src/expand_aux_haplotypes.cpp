@@ -31,6 +31,7 @@ aux_haplotype_t build_aux_haplotype(sv_t& sv, char* chr_seq, hts_pos_t chr_len) 
     if (svtype != "DEL" && svtype != "INS" && svtype != "RPL") return {};
     if (sv.incomplete_ins_seq() || (svtype != "DEL" && sv.ins_seq.empty())) return {};
 
+    hts_pair_pos_t main_ref{sv.start+1, sv.end+1};
     hts_pos_t atom_beg = sv.start, atom_end = sv.end;
     hts_pos_t left_inserted = 0, right_inserted = 0;
     for (const snp_t& snp : sv.aux_snps) {
@@ -40,7 +41,7 @@ aux_haplotype_t build_aux_haplotype(sv_t& sv, char* chr_seq, hts_pos_t chr_len) 
     for (const auto& indel : sv.aux_indels) {
         atom_beg = std::min(atom_beg, indel->start);
         atom_end = std::max(atom_end, indel->end);
-        if (indel->end < sv.start) left_inserted += indel->ins_seq.length();
+        if (in_left_flank(*indel, main_ref)) left_inserted += indel->ins_seq.length();
         if (indel->start >= sv.end) right_inserted += indel->ins_seq.length();
     }
     if (atom_end-atom_beg > 20000) return {};
@@ -54,7 +55,7 @@ aux_haplotype_t build_aux_haplotype(sv_t& sv, char* chr_seq, hts_pos_t chr_len) 
     std::vector<allele_edit_t> right_edits;
     std::unique_ptr<char[]> left, right;
     try {
-        left.reset(generate_haplotype_left(chr_seq, sv.start, left_len, aux_indels, aux_snps, &result.edits, nullptr, sv.id, sv.chr));
+        left.reset(generate_haplotype_left(chr_seq, main_ref, left_len, aux_indels, aux_snps, &result.edits, nullptr, sv.id, sv.chr));
         right.reset(generate_haplotype_right(chr_seq, chr_len, sv.end+1, right_len, aux_indels, aux_snps, &right_edits, nullptr, sv.id, sv.chr));
     } catch (...) {
         return {};
@@ -308,7 +309,7 @@ bool filter_aux_atoms(sv_t& sv, char* chr_seq, hts_pos_t chr_len, open_samFile_t
     if (status < -1) throw std::runtime_error("Unable to read BAM for " + sv.id + ".");
 
     std::string ref_main = haplotype.sequence;
-    std::string main_reference = sv.svtype() == "INS" ? "" : std::string(chr_seq+sv.start+1, sv.end-sv.start);
+    std::string main_reference(chr_seq+sv.start+1, sv.end-sv.start);
     ref_main.replace(haplotype.main_begin, haplotype.main_end-haplotype.main_begin, main_reference);
     auto main_signatures = atom_signatures(haplotype.sequence, haplotype.main_begin, haplotype.main_end, ref_main);
     hts_pos_t window_begin = std::max(hts_pos_t(0), sv.start-99), window_end = std::min(chr_len, sv.end+101);
@@ -343,7 +344,7 @@ bool filter_aux_atoms(sv_t& sv, char* chr_seq, hts_pos_t chr_len, open_samFile_t
     }
     std::vector<std::shared_ptr<sv_t>> retained_indels;
     for (const auto& indel : sv.aux_indels) {
-        std::string alt = indel->svtype() == "DEL" ? "" : indel->ins_seq;
+        std::string alt = indel->ins_seq;
         alt.erase(std::remove(alt.begin(), alt.end(), '-'), alt.end());
         if (!contradicted(allele_edit_kind_t::INDEL, indel->start+1, indel->end+1, alt)) retained_indels.push_back(indel);
     }
@@ -353,40 +354,11 @@ bool filter_aux_atoms(sv_t& sv, char* chr_seq, hts_pos_t chr_len, open_samFile_t
 }
 
 std::shared_ptr<sv_t> copy_indel_atom(std::shared_ptr<sv_t> sv) {
-    std::shared_ptr<sv_t> copy;
-    if (sv->svtype() == "DEL") {
-        copy = std::make_shared<deletion_t>(sv->chr, sv->start, sv->end, sv->ins_seq, nullptr, nullptr, nullptr, nullptr);
-    } else if (sv->svtype() == "INS") {
-        copy = std::make_shared<insertion_t>(sv->chr, sv->start, sv->end, sv->ins_seq, nullptr, nullptr, nullptr, nullptr);
-    } else {
-        throw std::runtime_error("Unsupported AUX_INDEL type in haplotype expansion: " + sv->svtype());
-    }
+    auto copy = make_indel_atom(sv->chr, sv->start, sv->end, sv->ins_seq);
     copy->id = sv->id;
     copy->source = sv->source;
     copy->hpid = sv->hpid;
     return copy;
-}
-
-void append_indel_atoms(std::vector<std::shared_ptr<sv_t>>& dest, std::shared_ptr<sv_t> sv) {
-
-    if (sv->svtype() != "DEL" && sv->svtype() != "INS") return;
-
-    if (sv->start != sv->end && !sv->ins_seq.empty()) {
-        std::shared_ptr<sv_t> del = std::make_shared<deletion_t>(sv->chr, sv->start, sv->end, "", nullptr, nullptr, nullptr, nullptr);
-        del->id = sv->id;
-        del->source = sv->source;
-        del->hpid = sv->hpid;
-        dest.push_back(del);
-
-        std::shared_ptr<sv_t> ins = std::make_shared<insertion_t>(sv->chr, sv->start, sv->start, sv->ins_seq, nullptr, nullptr, nullptr, nullptr);
-        ins->id = sv->id;
-        ins->source = sv->source;
-        ins->hpid = sv->hpid;
-        dest.push_back(ins);
-        return;
-    }
-
-    dest.push_back(copy_indel_atom(sv));
 }
 
 std::shared_ptr<sv_t> make_aux_indel_record(std::shared_ptr<sv_t> parent, size_t aux_idx) {
@@ -398,7 +370,11 @@ std::shared_ptr<sv_t> make_aux_indel_record(std::shared_ptr<sv_t> parent, size_t
     aux_record->junction_remap_ref_beg = parent->junction_remap_ref_beg;
     aux_record->junction_remap_ref_end = parent->junction_remap_ref_end;
     aux_record->aux_snps = parent->aux_snps;
-    if (parent->svtype() != "INS" || !parent->incomplete_ins_seq()) append_indel_atoms(aux_record->aux_indels, parent);
+    // Preserve a complete parent as a single edit in its child's haplotype.
+    const auto type = parent->svtype();
+    if ((type == "DEL" || type == "INS" || type == "RPL") && !parent->incomplete_ins_seq()) {
+        aux_record->aux_indels.push_back(copy_indel_atom(parent));
+    }
     for (size_t i = 0; i < parent->aux_indels.size(); i++) {
         if (i != aux_idx) {
             aux_record->aux_indels.push_back(copy_indel_atom(parent->aux_indels[i]));
@@ -451,6 +427,8 @@ int main(int argc, char* argv[]) {
     for (const auto& sv : svs) {
         expanded_svs.push_back({sv, sv->vcf_entry});
         for (size_t aux_idx = 0; aux_idx < sv->aux_indels.size(); aux_idx++) {
+            // Equal-length replacements supply context. There is no standalone RPL genotyper.
+            if (sv->aux_indels[aux_idx]->svtype() == "RPL") continue;
             expanded_svs.push_back({make_aux_indel_record(sv, aux_idx), sv->vcf_entry});
         }
     }

@@ -364,16 +364,13 @@ std::shared_ptr<sv_t> replace_main_indel(std::shared_ptr<sv_t> old_main, std::sh
 std::shared_ptr<sv_t> merge_adjacent_main_indel(std::shared_ptr<sv_t> main_sv, normalization_provenance_t* provenance = nullptr) {
 	if (is_complex_indel(main_sv) || (main_sv->svtype() != "DEL" && main_sv->svtype() != "INS")) return main_sv;
 	for (auto it = main_sv->aux_indels.begin(); it != main_sv->aux_indels.end(); ++it) {
-		if ((*it)->svtype() == main_sv->svtype() || (*it)->incomplete_ins_seq()) continue;
+		if (is_complex_indel(*it) || (*it)->svtype() == main_sv->svtype() || (*it)->incomplete_ins_seq()) continue;
 		auto del = main_sv->svtype() == "DEL" ? main_sv : *it;
 		auto ins = main_sv->svtype() == "INS" ? main_sv : *it;
 		if (del->svtype() != "DEL" || ins->svtype() != "INS") continue;
 		if (ins->start != del->start && ins->start != del->end) continue;
 
-		std::shared_ptr<sv_t> complex;
-		if (del->svsize() > ins->svsize()) complex = std::make_shared<deletion_t>(del->chr, del->start, del->end, ins->ins_seq, nullptr, nullptr, nullptr, nullptr);
-		else if (ins->svsize() > del->svsize()) complex = std::make_shared<insertion_t>(del->chr, del->start, del->end, ins->ins_seq, nullptr, nullptr, nullptr, nullptr);
-		else complex = std::make_shared<replacement_t>(del->chr, del->start, del->end, ins->ins_seq, nullptr, nullptr, nullptr, nullptr);
+		auto complex = make_indel_atom(del->chr, del->start, del->end, ins->ins_seq);
 		if (provenance != nullptr) provenance->inserted[complex.get()] = insertion_origin_slice(provenance, ins.get(), 0, ins->ins_seq.length());
 		main_sv->aux_indels.erase(it);
 		return replace_main_indel(main_sv, complex);
@@ -492,9 +489,7 @@ std::vector<std::shared_ptr<sv_t>> vars_from_alignment(StripedSmithWaterman::Ali
 			int del_length = op == 'D' ? op_length : next_length;
 			int ins_length = op == 'I' ? op_length : next_length;
 			std::string ins_seq(alt_seq+query_pos, ins_length);
-			if (del_length > ins_length) vars.push_back(std::make_shared<deletion_t>(chr, current_pos-1, current_pos+del_length-1, ins_seq, nullptr, nullptr, nullptr, nullptr));
-			else if (ins_length > del_length) vars.push_back(std::make_shared<insertion_t>(chr, current_pos-1, current_pos+del_length-1, ins_seq, nullptr, nullptr, nullptr, nullptr));
-			else vars.push_back(std::make_shared<replacement_t>(chr, current_pos-1, current_pos+del_length-1, ins_seq, nullptr, nullptr, nullptr, nullptr));
+			vars.push_back(make_indel_atom(chr, current_pos-1, current_pos+del_length-1, ins_seq));
 			if (provenance != nullptr) provenance->inserted[vars.back().get()] = query_origin_slice(alt_query_positions, query_pos, ins_length);
 			current_pos += del_length;
 			query_pos += ins_length;
@@ -530,7 +525,7 @@ bool realign_haplotype_atoms(std::shared_ptr<sv_t> sv, std::vector<std::shared_p
 	std::vector<snp_t> aux_snps = sv->aux_snps;
 	std::vector<allele_edit_t> lf_edits, rf_edits;
 	std::vector<allele_base_mapping_t> lf_mapping, rf_mapping;
-	char* lf_seq = generate_haplotype_left(chr_seq, ins_start, extend, aux_indels, aux_snps, provenance ? &lf_edits : nullptr, provenance ? &lf_mapping : nullptr, sv->id, sv->chr);
+	char* lf_seq = generate_haplotype_left(chr_seq, {ins_start+1, ins_end+1}, extend, aux_indels, aux_snps, provenance ? &lf_edits : nullptr, provenance ? &lf_mapping : nullptr, sv->id, sv->chr);
 	char* rf_seq = generate_haplotype_right(chr_seq, chr_len, ins_end+1, extend, aux_indels, aux_snps, provenance ? &rf_edits : nullptr, provenance ? &rf_mapping : nullptr, sv->id, sv->chr);
 
 	hts_pos_t lf_len = strlen(lf_seq), rf_len = strlen(rf_seq), alt_len = lf_len + sv->ins_seq.length() + rf_len;

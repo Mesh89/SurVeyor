@@ -159,10 +159,10 @@ inline void validate_aux_haplotype(const std::vector<std::shared_ptr<sv_t>>& aux
             const std::shared_ptr<sv_t>& prev = aux_indels[i-1];
             throw std::runtime_error("Overlapping AUX indels on " + indel->chr + " at positions " + std::to_string(prev->start) + ".." + std::to_string(prev->end) + " and " + std::to_string(indel->start) + ".." + std::to_string(indel->end) + ".");
         }
-        if (indel->svtype() != "DEL") continue;
+        if (indel->start == indel->end) continue;
         while (snp_idx < aux_snps.size() && aux_snps[snp_idx].pos <= indel->start) snp_idx++;
         if (snp_idx < aux_snps.size() && aux_snps[snp_idx].pos <= indel->end) {
-            throw std::runtime_error("AUX SNP on " + indel->chr + " at position " + std::to_string(aux_snps[snp_idx].pos) + " lies inside AUX DEL at positions " + std::to_string(indel->start) + ".." + std::to_string(indel->end) + ".");
+            throw std::runtime_error("AUX SNP on " + indel->chr + " at position " + std::to_string(aux_snps[snp_idx].pos) + " lies inside AUX indel at positions " + std::to_string(indel->start) + ".." + std::to_string(indel->end) + ".");
         }
     }
 }
@@ -171,7 +171,31 @@ inline void append_reference_mapping(std::vector<allele_base_mapping_t>& mapping
     for (int i = 0; i < len; i++) mapping.push_back({reverse ? ref_start+len-1-i : ref_start+i, reverse});
 }
 
-inline char* generate_haplotype_left(char* chrom_seq, hts_pos_t hap_end, hts_pos_t hap_len, 
+// main_ref is the half-open interval replaced by the central edit. The right
+// flank owns every insertion at main_ref.end, including when the interval is empty.
+inline bool in_left_flank(const sv_t& aux, hts_pair_pos_t main_ref) {
+    return aux.end+1 <= main_ref.beg && aux.start+1 < main_ref.end;
+}
+
+// Replace [start+1, end+1) with the known ALT bases. Clip at the outer edge
+// of the flank and record the edit only when its entire ALT fits.
+inline hts_pos_t emit_aux_indel(const sv_t& indel, char* hap_seq, hts_pair_pos_t space, bool left, std::vector<allele_edit_t>* edits) {
+    std::string known;
+    bool incomplete = indel.ins_seq.find('-') != std::string::npos;
+    if (incomplete) {
+        for (char base : indel.ins_seq) if (base != '-') known += base;
+    }
+    const std::string& alt = incomplete ? known : indel.ins_seq;
+    hts_pos_t copied = std::min<hts_pos_t>(alt.size(), space.end-space.beg);
+    hts_pos_t begin = left ? space.end-copied : space.beg;
+    alt.copy(hap_seq+begin, copied, left ? alt.size()-copied : 0);
+    if (edits && copied == hts_pos_t(alt.size())) {
+        edits->emplace_back(allele_edit_kind_t::INDEL, indel.start+1, indel.end+1, begin, begin+copied, indel.end-indel.start+copied);
+    }
+    return copied;
+}
+
+inline char* generate_haplotype_left(char* chrom_seq, hts_pair_pos_t main_ref, hts_pos_t hap_len,
     std::vector<std::shared_ptr<sv_t>>& aux_indels, std::vector<snp_t>& aux_snps, std::vector<allele_edit_t>* edits = nullptr, std::vector<allele_base_mapping_t>* mapping = nullptr, const std::string& id = "", const std::string& chr = "") {
     
     std::sort(aux_indels.begin(), aux_indels.end(), aux_indel_haplotype_order);
@@ -186,10 +210,10 @@ inline char* generate_haplotype_left(char* chrom_seq, hts_pos_t hap_end, hts_pos
         throw std::runtime_error("Invalid AUX haplotype for SV " + id + (chr.empty() || has_chr ? "" : " on " + chr) + ": " + message);
     }
 
-    // Include SNPs on the inclusive endpoint; indels must end strictly before it.
+    hts_pos_t hap_end = main_ref.beg-1;
     int curr_snp_idx = aux_snps.size()-1, curr_indel_idx = aux_indels.size()-1;
     while (curr_snp_idx >= 0 && aux_snps[curr_snp_idx].pos > hap_end) curr_snp_idx--;
-    while (curr_indel_idx >= 0 && aux_indels[curr_indel_idx]->end >= hap_end) curr_indel_idx--;
+    while (curr_indel_idx >= 0 && !in_left_flank(*aux_indels[curr_indel_idx], main_ref)) curr_indel_idx--;
         
     // Output buffer
     char* hap_seq = new char[hap_len + 1];
@@ -199,7 +223,7 @@ inline char* generate_haplotype_left(char* chrom_seq, hts_pos_t hap_end, hts_pos
     if (mapping != nullptr) mapping->assign(hap_len, {});
     
     hts_pos_t remaining_hap_len = hap_len;
-    while (hap_end > 0 && remaining_hap_len > 0) {
+    while (hap_end >= 0 && remaining_hap_len > 0) {
         const hts_pos_t next_snp_pos = (curr_snp_idx >= 0) ? aux_snps[curr_snp_idx].pos : -10;
         const hts_pos_t next_indel_end = (curr_indel_idx >= 0) ? aux_indels[curr_indel_idx]->end : -10;
         
@@ -214,22 +238,9 @@ inline char* generate_haplotype_left(char* chrom_seq, hts_pos_t hap_end, hts_pos
         hap_end -= copy_len;
 
         if (next_indel_end+1 == copy_start) { // we insert the indel
-            std::shared_ptr<sv_t> indel = aux_indels[curr_indel_idx];
-            if (indel->svtype() == "DEL") {
-                if (edits != nullptr) edits->push_back({allele_edit_kind_t::INDEL, indel->start+1, indel->end+1, int(remaining_hap_len), int(remaining_hap_len), int(indel->end-indel->start)});
-                hap_end = indel->start;
-            } else if (indel->svtype() == "INS") {
-                hts_pos_t copied = 0;
-                hts_pos_t inserted_len = 0;
-                for (char base : indel->ins_seq) if (base != '-') inserted_len++;
-                for (auto it = indel->ins_seq.rbegin(); it != indel->ins_seq.rend() && copied < remaining_hap_len; ++it) {
-                    if (*it == '-') continue;
-                    hap_seq[remaining_hap_len - copied - 1] = *it;
-                    copied++;
-                }
-                if (edits != nullptr && copied == inserted_len) edits->push_back({allele_edit_kind_t::INDEL, indel->start+1, indel->end+1, int(remaining_hap_len-copied), int(remaining_hap_len), int(indel->end-indel->start+inserted_len)});
-                remaining_hap_len -= copied;
-            }
+            const auto& indel = *aux_indels[curr_indel_idx];
+            remaining_hap_len -= emit_aux_indel(indel, hap_seq, {0, remaining_hap_len}, true, edits);
+            hap_end = indel.start;
             curr_indel_idx--;
         } else if (next_snp_pos+1 == copy_start && remaining_hap_len > 0) { // we insert the SNP
             hap_seq[remaining_hap_len-1] = aux_snps[curr_snp_idx].alt_base;
@@ -286,11 +297,14 @@ inline char* generate_haplotype_right(char* chrom_seq, hts_pos_t chrom_len, hts_
     hts_pos_t remaining_hap_len = hap_len;
     hts_pos_t out_pos = 0; // next write position in hap_seq (left-to-right)
 
-    while (remaining_hap_len > 0 && hap_start < chrom_len) {
+    while (remaining_hap_len > 0 && hap_start <= chrom_len) {
         const hts_pos_t next_snp_pos =
             (curr_snp_idx < aux_snps.size()) ? aux_snps[curr_snp_idx].pos : chrom_len + 10; // make sure we don't trigger SNP/indel logic when at the end of chromosome
         const hts_pos_t next_indel_start =
             (curr_indel_idx < aux_indels.size()) ? aux_indels[curr_indel_idx]->start : chrom_len + 10;
+
+        // An insertion after the last reference base still has ALT bases to emit.
+        if (hap_start == chrom_len && next_indel_start+1 != hap_start) break;
 
         // Copy reference until just before the next event (SNP or indel anchor).
         // copy_end is exclusive, i.e., the first base we do NOT copy
@@ -307,23 +321,10 @@ inline char* generate_haplotype_right(char* chrom_seq, hts_pos_t chrom_len, hts_
         hap_start = copy_end;
 
         if (hap_start == next_indel_start+1) {
-            std::shared_ptr<sv_t> indel = aux_indels[curr_indel_idx];
-            if (indel->svtype() == "DEL") {
-                if (edits != nullptr) edits->push_back({allele_edit_kind_t::INDEL, indel->start+1, indel->end+1, int(out_pos), int(out_pos), int(indel->end-indel->start)});
-                hap_start = indel->end + 1;
-            } else if (indel->svtype() == "INS") {
-                hts_pos_t copied = 0;
-                hts_pos_t inserted_len = 0;
-                for (char base : indel->ins_seq) if (base != '-') inserted_len++;
-                for (auto it = indel->ins_seq.begin(); it != indel->ins_seq.end() && copied < remaining_hap_len; ++it) {
-                    if (*it == '-') continue;
-                    hap_seq[out_pos + copied] = *it;
-                    copied++;
-                }
-                if (edits != nullptr && copied == inserted_len) edits->push_back({allele_edit_kind_t::INDEL, indel->start+1, indel->end+1, int(out_pos), int(out_pos+copied), int(indel->end-indel->start+inserted_len)});
-                out_pos += copied;
-                remaining_hap_len -= copied;
-            }
+            const auto& indel = *aux_indels[curr_indel_idx];
+            out_pos += emit_aux_indel(indel, hap_seq, {out_pos, hap_len}, false, edits);
+            remaining_hap_len = hap_len-out_pos;
+            hap_start = indel.end+1;
             curr_indel_idx++;
         } else if (hap_start == next_snp_pos && remaining_hap_len > 0) {
             hap_seq[out_pos] = aux_snps[curr_snp_idx].alt_base;

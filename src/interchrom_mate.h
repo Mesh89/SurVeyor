@@ -157,8 +157,7 @@ struct interchrom_mate_check_t {
         const auto& m = score_mate(worker, stable, pad, config, fetched);
         if (!m.found) return insertion;
         if (context.sequence.empty()) {
-            std::unique_ptr<char[]> left(generate_haplotype_left(
-                chr_seq, sv->start, pad, sv->aux_indels, sv->aux_snps, nullptr, nullptr, sv->id, sv->chr));
+            std::unique_ptr<char[]> left(generate_haplotype_left(chr_seq, {sv->start+1, sv->end+1}, pad, sv->aux_indels, sv->aux_snps, nullptr, nullptr, sv->id, sv->chr));
             std::unique_ptr<char[]> right(generate_haplotype_right(
                 chr_seq, chr_len, sv->end + 1, pad, sv->aux_indels, sv->aux_snps, nullptr, nullptr, sv->id, sv->chr));
             context.sequence = std::string(left.get()) + sv->ins_seq + right.get();

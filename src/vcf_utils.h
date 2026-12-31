@@ -1517,11 +1517,7 @@ std::shared_ptr<sv_t> bcf_to_sv(bcf_hdr_t* hdr, bcf1_t* b) {
 			std::getline(indel_ss, ins_seq, ':');
 			hts_pos_t start = std::stoll(start_str);
 			hts_pos_t end = std::stoll(end_str);
-			if (start == end) {
-				sv->aux_indels.push_back(std::make_shared<insertion_t>(bcf_seqname_safe(hdr, b), start-1, end-1, ins_seq, nullptr, nullptr, nullptr, nullptr));
-			} else {
-				sv->aux_indels.push_back(std::make_shared<deletion_t>(bcf_seqname_safe(hdr, b), start-1, end-1, ins_seq, nullptr, nullptr, nullptr, nullptr));
-			}
+			sv->aux_indels.push_back(make_indel_atom(bcf_seqname_safe(hdr, b), start-1, end-1, ins_seq));
 		}
 	}
 	free(s_data);
