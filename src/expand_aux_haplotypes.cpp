@@ -537,5 +537,5 @@ int main(int argc, char* argv[]) {
     }
 
     tbx_index_build(out_vcf_fname.c_str(), 0, &tbx_conf_vcf);
-    return 0;
+    exit_without_cleanup();
 }

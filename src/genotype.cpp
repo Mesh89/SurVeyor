@@ -1656,7 +1656,7 @@ int main(int argc, char* argv[]) {
     prefetch_jobs.resize(contig_map.size());
     next_contig_with_blocks.assign(contig_map.size(), -1);
     int next = -1;
-    for (int id = int(contig_map.size()) - 1; id >= 0; --id) {
+    for (int id = 0; id < contig_map.size(); id++) {
         const auto& calls = evidence_svs_by_contig[id];
         bool has_blocks = std::any_of(calls.begin(), calls.end(), [reassign_evidence](const sv_t* sv) {
             return !reassign_evidence || (USE_HP_SPECIFIC_PATH && sv->hp_genotyped) || genotype_when_reassigning_evidence(sv);
@@ -1667,7 +1667,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    // genotype chrs in descending order of svs
+    // The slowest blocks are in the unplaced contigs, which are usually last in the reference. Start from them, so that no thread is left alone with them at the end.
     ctpl::thread_pool thread_pool(config.threads);
     std::vector<std::future<void> > futures;
     const int BLOCK_SIZE = 20;
@@ -1676,7 +1676,7 @@ int main(int argc, char* argv[]) {
         remaining_blocks_per_chr[contig_id]++;
     };
 
-    for (int contig_id = 0; contig_id < contig_map.size(); contig_id++) {
+    for (int contig_id = int(contig_map.size())-1; contig_id >= 0; contig_id--) {
 	    	std::string contig_name = contig_map.get_name(contig_id);
 
         // A run skipped entirely by reassignment has no DEL or INS worker.
@@ -1867,4 +1867,5 @@ int main(int argc, char* argv[]) {
     delete bam_pool;
 
     sv_consensus_cache::cache().write();
+    exit_without_cleanup();
 }

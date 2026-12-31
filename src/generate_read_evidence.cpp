@@ -152,7 +152,8 @@ int main(int argc, char* argv[]) {
     ctpl::thread_pool thread_pool(config.threads);
     std::vector<std::future<void>> futures;
     const int BLOCK_SIZE = 20;
-    for (int contig_id = 0; contig_id < contig_map.size(); contig_id++) {
+    // The slowest blocks are in the unplaced contigs, which are usually last in the reference. Start from them, so that no thread is left alone with them at the end.
+    for (int contig_id = int(contig_map.size())-1; contig_id >= 0; contig_id--) {
         if (svs_by_contig[contig_id].empty()) continue;
         std::string chr = contig_map.get_name(contig_id);
         char* contig_seq = chr_seqs.get_seq(chr);

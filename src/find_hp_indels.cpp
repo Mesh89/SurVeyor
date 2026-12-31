@@ -1354,5 +1354,5 @@ int main(int argc, char* argv[]) {
     if (tbx_index_build(out_vcf_fname.c_str(), 0, &tbx_conf_vcf) != 0) {
         throw std::runtime_error("Unable to index " + out_vcf_fname + ".");
     }
-    return 0;
+    exit_without_cleanup();
 }
