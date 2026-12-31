@@ -86,42 +86,52 @@ hp_overflow_resolution_t resolve_hp_overflow(const std::string& read_seq, int ob
     hts_pos_t extend = read_seq.length() - 1;
     hts_pos_t haplotype_beg = std::max(hts_pos_t(0), ref_hp_range.beg - extend);
     hts_pos_t haplotype_end = std::min(contig_len, ref_hp_range.end + extend);
-    std::string ref_haplotype(contig_seq + haplotype_beg, haplotype_end - haplotype_beg);
-    hts_pos_t hp_beg = ref_hp_range.beg - haplotype_beg;
-    hts_pos_t hp_end = ref_hp_range.end - haplotype_beg;
+    const char* left_flank = contig_seq + haplotype_beg,* right_flank = contig_seq + ref_hp_range.end;
+    int left_flank_len = ref_hp_range.beg - haplotype_beg, right_flank_len = haplotype_end - ref_hp_range.end;
+    int read_len = read_seq.length();
 
-    std::string left_flank = ref_haplotype.substr(0, hp_beg);
-    std::string right_flank = ref_haplotype.substr(hp_end);
+    // Place the read without gaps on the haplotypes with every HP length. Its mismatches with the flanks do not depend on the HP length:
+    // left_mismatches[p] is for a read that starts at base p of the left flank, right_mismatches[q] is for a right flank that starts at base q of the read.
+    static thread_local std::vector<int> left_mismatches, right_mismatches, non_hp_bases;
+    left_mismatches.assign(left_flank_len + 1, 0);
+    for (int p = 0; p < left_flank_len; p++) left_mismatches[p] = number_of_mismatches_fast(read_seq.data(), left_flank + p, std::min(read_len, left_flank_len - p), INT32_MAX);
+    right_mismatches.assign(read_len + 1, 0);
+    for (int q = std::max(0, read_len - right_flank_len); q < read_len; q++) right_mismatches[q] = number_of_mismatches_fast(read_seq.data() + q, right_flank, read_len - q, INT32_MAX);
+    non_hp_bases.assign(read_len + 1, 0);
+    for (int q = 0; q < read_len; q++) non_hp_bases[q + 1] = non_hp_bases[q] + (read_seq[q] != hp_base);
+
     hp_overflow_resolution_t best_resolution;
     int best_score = 0;
     bool best_score_is_tied = false;
     for (int hp_len = 0; hp_len <= std::max(ref_hp_len, observed_hp_len); hp_len++) {
-        std::string haplotype = left_flank + std::string(hp_len, hp_base) + right_flank;
-        ungapped_aln_t aln = best_ungapped_aln(read_seq.c_str(), read_seq.length(), haplotype.c_str(), haplotype.length(), 0);
-        if (aln.query_begin != 0 || aln.query_end != (int) read_seq.length()) continue;
-        int candidate_hp_beg = left_flank.length();
-        int candidate_hp_end = candidate_hp_beg + hp_len;
-        if (aln.ref_begin > candidate_hp_beg || aln.ref_end < candidate_hp_end) continue;
+        // The first placement with fewest mismatches.
+        int best_placement = -1, fewest_mismatches = INT32_MAX;
+        for (int p = 0; p <= left_flank_len + hp_len + right_flank_len - read_len; p++) {
+            int query_hp_beg = std::min(read_len, std::max(0, left_flank_len - p)), query_hp_end = std::min(read_len, left_flank_len + hp_len - p);
+            int mismatches = left_mismatches[std::min(p, left_flank_len)] + non_hp_bases[query_hp_end] - non_hp_bases[query_hp_beg] + right_mismatches[query_hp_end];
+            if (mismatches < fewest_mismatches) {
+                fewest_mismatches = mismatches;
+                best_placement = p;
+            }
+        }
+        // The read must span the HP.
+        int query_hp_beg = left_flank_len - best_placement, query_hp_end = query_hp_beg + hp_len;
+        if (best_placement < 0 || query_hp_beg < 0 || query_hp_end > read_len) continue;
 
-        int query_hp_beg = aln.query_begin + candidate_hp_beg - aln.ref_begin;
-        int query_hp_end = query_hp_beg + hp_len;
-        if (query_hp_beg < 0 || query_hp_end > (int) read_seq.length()) continue;
-
-        if (best_resolution.hp_len == UNDEFINED_HP_LEN || aln.score > best_score) {
+        int score = read_len - 5*fewest_mismatches;
+        if (best_resolution.hp_len == UNDEFINED_HP_LEN || score > best_score) {
             int left_tail_mismatches = 0, right_tail_mismatches = 0;
             for (int qpos = 0; qpos < query_hp_beg; qpos++) {
-                int ref_pos = aln.ref_begin + qpos;
-                if (toupper(read_seq[qpos]) != toupper(haplotype[ref_pos])) left_tail_mismatches++;
+                if (toupper(read_seq[qpos]) != toupper(left_flank[best_placement + qpos])) left_tail_mismatches++;
             }
-            for (int qpos = query_hp_end; qpos < (int) read_seq.length(); qpos++) {
-                int ref_pos = aln.ref_begin + qpos;
-                if (toupper(read_seq[qpos]) != toupper(haplotype[ref_pos])) right_tail_mismatches++;
+            for (int qpos = query_hp_end; qpos < read_len; qpos++) {
+                if (toupper(read_seq[qpos]) != toupper(right_flank[qpos - query_hp_end])) right_tail_mismatches++;
             }
             best_resolution = hp_overflow_resolution_t(hp_len, query_hp_beg, query_hp_end,
                 left_tail_mismatches, right_tail_mismatches);
-            best_score = aln.score;
+            best_score = score;
             best_score_is_tied = false;
-        } else if (aln.score == best_score) {
+        } else if (score == best_score) {
             best_score_is_tied = true;
         }
     }
