@@ -551,7 +551,7 @@ bool realign_haplotype_atoms(std::shared_ptr<sv_t> sv, std::vector<std::shared_p
 	StripedSmithWaterman::Alignment aln;
 	// keep extending the reference window until we find an alignment without soft clipping at either end (up to 10 times)
 	for (int i = 0; i <= 10; i++) {
-		normalization_aligner().Align(putative_alt_allele, chr_seq + ref_start, ref_end-ref_start, filter, &aln, 0);
+		normalization_aligner().AlignConsensus(putative_alt_allele, chr_seq + ref_start, ref_end-ref_start, filter, &aln, 0);
 		bool left_clipped = normalization_clipped(aln, true);
 		bool right_clipped = normalization_clipped(aln, false);
 		if ((!left_clipped && !right_clipped) || i == 10) break; // avoid expanding in the last loop
