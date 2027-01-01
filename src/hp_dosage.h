@@ -31,7 +31,7 @@ struct model_t {
     std::array<stratum_t, 104> strata;
     double epsilon = 0;
 
-    model_t(const std::string& panel, const hp_stutter_profile_t& profile);
+    model_t(const std::string& panel, const hp_stutter_profile_t& profile, int threads);
     const stratum_t* lookup(char base, int length) const;
 };
 

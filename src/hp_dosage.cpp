@@ -1,5 +1,6 @@
 #include "hp_dosage.h"
 #include "hp_stutter.h"
+#include "../libs/cptl_stl.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -34,6 +35,14 @@ int shifted(int key, int offset) {
 
 template<class T> double total(const T& v) {
     return std::accumulate(v.begin(), v.end(), 0.);
+}
+
+// Run f on every stratum with the threads of the pool.
+template<class F> void for_each_stratum(ctpl::thread_pool& pool, F f) {
+    std::vector<std::future<void>> tasks;
+    for (int k = 0; k < 104; ++k) tasks.push_back(pool.push([&f, k](int) { f(k); }));
+    for (auto& task : tasks) task.wait(); // all tasks use f, so none can be running if get() throws
+    for (auto& task : tasks) task.get();
 }
 
 // The PCG64 stream for seed 31013, initialized once for the ordered reference panel.
@@ -215,9 +224,9 @@ double log_sum(const std::vector<double>& v) {
 }
 
 // One E step. Allocate observed length counts first to diploid genotypes, then
-// to their two alleles, then to the seven native error categories.
+// to their two alleles. learn_kernel divides them into the seven native error categories.
 double expectation(const grid_t& grid, const std::vector<locus_t>& loci, int key,
-                   const kernel_t& kernel, std::vector<double>& prior, kernel_t& mass) {
+                   const kernel_t& kernel, std::vector<double>& prior, matrix_t& share) {
     const bool learn_prior = grid.width == 3;
     auto rows = emissions(grid, kernel, key);
     auto log_rows = log_emissions(rows);
@@ -235,7 +244,7 @@ double expectation(const grid_t& grid, const std::vector<locus_t>& loci, int key
             for (int j : h.nonzero) expected[p][j] += q * h.counts[j];
         }
     }
-    matrix_t share(grid.bins.size());
+    share.resize(grid.bins.size());
     for (size_t p = 0; p < rows.size(); ++p) {
         for (int j = 0; j < 23; ++j) {
             if (rows[p][j] == 0) continue;
@@ -244,12 +253,6 @@ double expectation(const grid_t& grid, const std::vector<locus_t>& loci, int key
             share[grid.pairs[p].left][j] += amount;
             share[grid.pairs[p].right][j] += amount;
         }
-    }
-    for (int a = 0; a < int(share.size()); ++a) {
-        int k = shifted(key, a - grid.width);
-        for (int j = 0; j < 23; ++j)
-            for (int d = 0; d < 7; ++d)
-                mass[k][d] += share[a][j] * (grid.bins[a][j][d] * kernel[k][d]);
     }
     double change = 0.;
     if (learn_prior) {
@@ -263,7 +266,7 @@ double expectation(const grid_t& grid, const std::vector<locus_t>& loci, int key
     return change;
 }
 
-void learn_kernel(const panel_t& panel, model_t& model, const grid_t& grid) {
+void learn_kernel(const panel_t& panel, model_t& model, const grid_t& grid, ctpl::thread_pool& pool) {
     const bool first = grid.width == 3;
     const kernel_t start = model.kernel;
     if (first) {
@@ -273,12 +276,22 @@ void learn_kernel(const panel_t& panel, model_t& model, const grid_t& grid) {
             if (!panel[k].empty()) model.strata[k].prior = grid.seed(5 + k % 26);
     }
     for (int step = 0; step < 40; ++step) {
-        kernel_t mass = {};
-        double change = 0;
-        for (int k = 0; k < 104; ++k) {
+        std::array<matrix_t, 104> shares;
+        std::array<double, 104> changes = {};
+        for_each_stratum(pool, [&](int k) {
             auto& group = model.strata[k];
-            if (panel[k].empty() || (!first && !group.active)) continue;
-            change = std::max(change, expectation(grid, panel[k], k, model.kernel, group.prior, mass));
+            if (panel[k].empty() || (!first && !group.active)) return;
+            changes[k] = expectation(grid, panel[k], k, model.kernel, group.prior, shares[k]);
+        });
+        kernel_t mass = {};
+        double change = *std::max_element(changes.begin(), changes.end());
+        for (int key = 0; key < 104; ++key) {
+            for (int a = 0; a < int(shares[key].size()); ++a) {
+                int k = shifted(key, a - grid.width);
+                for (int j = 0; j < 23; ++j)
+                    for (int d = 0; d < 7; ++d)
+                        mass[k][d] += shares[key][a][j] * (grid.bins[a][j][d] * model.kernel[k][d]);
+            }
         }
         for (int k = 0; k < 104; ++k) {
             double support = total(mass[k]);
@@ -404,25 +417,25 @@ std::pair<double, double> minimize(Loss loss, double low, double high) {
     throw std::runtime_error("HP background fit did not converge.");
 }
 
-double fit_background(const panel_t& panel, const model_t& model) {
+double fit_background(const panel_t& panel, const model_t& model, ctpl::thread_pool& pool) {
     std::array<matrix_t, 104> rows;
     for (int k = 0; k < 104; ++k)
         if (model.strata[k].active) rows[k] = emissions(full, model.kernel, k);
     auto loss = [&](double epsilon) {
-        double sum = 0;
-        std::vector<double> values(full.pairs.size());
-        for (int k = 0; k < 104; ++k) {
+        std::array<double, 104> partial = {};
+        for_each_stratum(pool, [&](int k) {
             const auto& group = model.strata[k];
-            if (!group.active) continue;
+            if (!group.active) return;
+            std::vector<double> values(full.pairs.size());
             auto matrix = log_emissions(rows[k], group.background, epsilon);
-            double partial = 0;
             for (const auto& locus : panel[k]) {
                 for (size_t p = 0; p < values.size(); ++p)
                     values[p] = likelihood(locus.fragments, matrix[p]) + group.log_prior[p];
-                partial += log_sum(values);
+                partial[k] += log_sum(values);
             }
-            sum -= partial;
-        }
+        });
+        double sum = 0;
+        for (double value : partial) sum -= value;
         if (!std::isfinite(sum)) throw std::runtime_error("Nonfinite HP background likelihood.");
         return sum;
     };
@@ -449,8 +462,9 @@ counts_t fragment_counts(int length, const std::map<int, double>& histogram) {
     return counts;
 }
 
-model_t::model_t(const std::string& fname, const hp_stutter_profile_t& profile) {
+model_t::model_t(const std::string& fname, const hp_stutter_profile_t& profile, int threads) {
     panel_t panel;
+    ctpl::thread_pool pool(threads);
     read_panel(fname, panel, *this);
     for (int k = 0; k < 104; ++k) {
         for (int d = -3; d <= 3; ++d)
@@ -459,7 +473,7 @@ model_t::model_t(const std::string& fname, const hp_stutter_profile_t& profile) 
         if (!(sum > 0)) throw std::runtime_error("Invalid HP stutter profile.");
         for (double& rate : kernel[k]) rate /= sum;
     }
-    learn_kernel(panel, *this, central);
+    learn_kernel(panel, *this, central, pool);
     bool has_background = false;
     int active = 0;
     for (int k = 0; k < 104; ++k) {
@@ -467,17 +481,21 @@ model_t::model_t(const std::string& fname, const hp_stutter_profile_t& profile) 
         if (!group.active) continue;
         has_background |= total(group.background) > 0;
         ++active;
+    }
+    for_each_stratum(pool, [&](int k) {
+        auto& group = strata[k];
+        if (!group.active) return;
         extend_prior(panel[k], kernel, k, central, wider, group.prior);
         extend_prior(panel[k], kernel, k, wider, full, group.prior);
         group.log_prior = log_weights(group.prior);
-    }
+    });
     if (!has_background) {
         for (auto& group : strata) group.active = false;
         std::cerr << "No supported HP background observations. HP dosage features are unavailable.\n";
         return;
     }
-    learn_kernel(panel, *this, full);
-    epsilon = fit_background(panel, *this);
+    learn_kernel(panel, *this, full, pool);
+    epsilon = fit_background(panel, *this, pool);
     for (int k = 0; k < 104; ++k) {
         auto& group = strata[k];
         if (group.active) group.log_likelihood = log_emissions(emissions(full, kernel, k), group.background, epsilon);

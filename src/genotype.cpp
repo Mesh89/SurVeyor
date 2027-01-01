@@ -1600,7 +1600,7 @@ int main(int argc, char* argv[]) {
     for (bcf1_t* record : vcf_records) bcf_destroy(record);
 
     // Fit once per genotype invocation, with identical inputs in both passes.
-    const hp_dosage::model_t dosage(workdir + "/hp_calibration.tsv", hp_stutter_profile);
+    const hp_dosage::model_t dosage(workdir + "/hp_calibration.tsv", hp_stutter_profile, config.threads);
     std::vector<std::map<hts_pos_t, hp_stutter_run_t>> hp_stutter_runs_by_contig(contig_map.size());
     for (int contig_id = 0; contig_id < contig_map.size(); contig_id++) {
         std::string contig_name = contig_map.get_name(contig_id);
