@@ -71,10 +71,7 @@ std::vector<ext_mate_map_t> mateseqs_w_mapq;
 std::vector<std::unique_ptr<std::unordered_map<std::string, int64_t>>> long_mate_nms_by_contig, outward_mate_nms_by_contig;
 std::vector<int> active_threads_per_chr;
 std::vector<int> remaining_blocks_per_chr;
-std::vector<std::once_flag> first_load, request_prefetch;
-std::vector<int> next_contig_with_blocks;
-std::vector<std::future<void>> prefetch_jobs;
-std::atomic<bool> prefetch_busy{false};
+std::vector<std::once_flag> first_load;
 // Accessed under the per-contig mutex. Each element has independent storage.
 std::vector<char> first_acquire;
 std::vector<std::mutex> mutex_per_chr;
@@ -1287,16 +1284,6 @@ static void ensure_chromosome(int contig_id) {
 
 std::pair<ext_mate_map_t*, evidence_map_t*> acquire_chromosome_data(int contig_id) {
     ensure_chromosome(contig_id);
-    int next = next_contig_with_blocks[contig_id];
-    if (next >= 0 && config.threads > 1) {
-        std::call_once(request_prefetch[contig_id], [contig_id, next] {
-            if (prefetch_busy.exchange(true)) return;
-            prefetch_jobs[contig_id] = std::async(std::launch::async, [next] {
-                struct release_slot { ~release_slot() { prefetch_busy.store(false); } } guard;
-                ensure_chromosome(next);
-            });
-        });
-    }
     mutex_per_chr[contig_id].lock();
     // Consume the prepared mate map once. Later acquire/release cycles use the
     // original reload policy, so the experiment only changes the first load.
@@ -1651,20 +1638,14 @@ int main(int argc, char* argv[]) {
     std::vector<output_block_t> output_blocks;
 
     first_load = std::vector<std::once_flag>(contig_map.size());
-    request_prefetch = std::vector<std::once_flag>(contig_map.size());
     first_acquire.assign(contig_map.size(), true);
-    prefetch_jobs.resize(contig_map.size());
-    next_contig_with_blocks.assign(contig_map.size(), -1);
-    int next = -1;
-    for (int id = 0; id < contig_map.size(); id++) {
+    std::vector<int> contigs_with_blocks; // in the order in which they are genotyped
+    for (int id = int(contig_map.size())-1; id >= 0; id--) {
         const auto& calls = evidence_svs_by_contig[id];
         bool has_blocks = std::any_of(calls.begin(), calls.end(), [reassign_evidence](const sv_t* sv) {
             return !reassign_evidence || (USE_HP_SPECIFIC_PATH && sv->hp_genotyped) || genotype_when_reassigning_evidence(sv);
         });
-        if (has_blocks) {
-            next_contig_with_blocks[id] = next;
-            next = id;
-        }
+        if (has_blocks) contigs_with_blocks.push_back(id);
     }
 
     // The slowest blocks are in the unplaced contigs, which are usually last in the reference. Start from them, so that no thread is left alone with them at the end.
@@ -1676,8 +1657,19 @@ int main(int argc, char* argv[]) {
         remaining_blocks_per_chr[contig_id]++;
     };
 
+    // Loading the data of a contig can take as long as genotyping it, so load it while the previous two contigs are genotyped.
+    size_t next_load = 0;
+    auto queue_next_load = [&]() {
+        if (next_load == contigs_with_blocks.size()) return;
+        int id = contigs_with_blocks[next_load++];
+        futures.push_back(thread_pool.push([id](int) { ensure_chromosome(id); }));
+    };
+    const int LOAD_AHEAD = config.threads > 1 ? 2 : 0;
+    for (int i = 0; i < LOAD_AHEAD; i++) queue_next_load();
+
     for (int contig_id = int(contig_map.size())-1; contig_id >= 0; contig_id--) {
 	    	std::string contig_name = contig_map.get_name(contig_id);
+        if (std::find(contigs_with_blocks.begin(), contigs_with_blocks.end(), contig_id) != contigs_with_blocks.end()) queue_next_load();
 
         // A run skipped entirely by reassignment has no DEL or INS worker.
         // Measure those runs separately, without scheduling any GT updates.
@@ -1788,7 +1780,6 @@ int main(int argc, char* argv[]) {
     for (int i = 0; i < futures.size(); i++) {
         futures[i].get();
     }
-    for (auto& job : prefetch_jobs) if (job.valid()) job.get();
     futures.clear();
     // if (reassign_evidence) {
     //     for (int contig_id = 0; contig_id < contig_map.size(); contig_id++) {
