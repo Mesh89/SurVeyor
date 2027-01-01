@@ -23,6 +23,10 @@ const int GENOTYPE_CONSENSUS_EXTENSION = 500;
 const bool USE_HP_SPECIFIC_PATH = true;
 
 using stats_t = std::unordered_map<std::string, std::unordered_map<std::string, int>>;
+struct par_region_t {
+    std::string chrom;
+    int64_t start, end;
+};
 using features_t = std::unordered_map<std::string, double>;
 
 const std::vector<std::string>& default_feature_names() {
@@ -129,13 +133,18 @@ std::vector<std::string> split(const std::string& str, char delim) {
     return fields;
 }
 
-stats_t load_stats(const std::string& fname) {
+stats_t load_stats(const std::string& fname, std::vector<par_region_t>& par_regions) {
     std::ifstream in(fname);
     if (!in) throw std::runtime_error("Failed to open stats file " + fname + ".");
     stats_t stats;
     std::string stat, key;
-    int value;
-    while (in >> stat >> key >> value) stats[stat][key] = value;
+    int64_t value;
+    while (in >> stat >> key >> value) {
+        if (stat == "par_end") {
+            size_t sep = key.rfind(':');
+            par_regions.push_back({key.substr(0, sep), std::stoll(key.substr(sep+1)), value});
+        } else stats[stat][key] = value;
+    }
     return stats;
 }
 
@@ -576,9 +585,15 @@ void add_hp_dosage_features(features_t& features, bcf_hdr_t* hdr, bcf1_t* record
     features["HP_EFFECTIVE_DEPTH"] = hp[2];
 }
 
-std::vector<double> record_to_features(bcf_hdr_t* hdr, bcf1_t* record, const stats_t& stats, const std::vector<std::string>& feature_names, const std::unordered_map<std::string, std::vector<alt_read_metrics_t>>& alt_reads_by_vid) {
-    std::string chrom = bcf_seqname(hdr, record);
-    double min_depth = get_stat(stats, "min_depth", chrom), max_depth = get_stat(stats, "max_depth", chrom);
+std::vector<double> record_to_features(bcf_hdr_t* hdr, bcf1_t* record, const stats_t& stats, const std::vector<std::string>& feature_names, const std::unordered_map<std::string, std::vector<alt_read_metrics_t>>& alt_reads_by_vid, const std::vector<par_region_t>& par_regions = {}) {
+    std::string depth_chrom = bcf_seqname(hdr, record);
+    for (const auto& par : par_regions) {
+        if (depth_chrom == par.chrom && record->pos < par.end && record_stop(record) > par.start) {
+            depth_chrom = ".";
+            break;
+        }
+    }
+    double min_depth = get_stat(stats, "min_depth", depth_chrom), max_depth = get_stat(stats, "max_depth", depth_chrom);
     int max_is = get_stat(stats, "max_is", "."), read_len = get_stat(stats, "read_len", ".");
     double min_pairs_crossing_point = stats.at("min_pairs_crossing_gap").at("0"), max_pairs_crossing_point = stats.at("max_pairs_crossing_gap").at("0");
     std::string model_name = get_model_name(hdr, record, max_is, read_len), svtype = get_svtype(hdr, record), source = get_info_string(hdr, record, "SOURCE");
@@ -959,7 +974,8 @@ void extract_features(const std::string& vcf_fname, const std::string& stats_fna
         int id = bcf_hdr_id2int(hdr, BCF_DT_ID, tag);
         if (!bcf_hdr_idinfo_exists(hdr, BCF_HL_FMT, id)) throw std::runtime_error(std::string("Input VCF header lacks FORMAT/") + tag + ".");
     }
-    stats_t stats = load_stats(stats_fname);
+    std::vector<par_region_t> par_regions;
+    stats_t stats = load_stats(stats_fname, par_regions);
     const std::map<std::string, std::vector<std::string>> model_features = load_model_features(model_stage_dir);
     const std::vector<alt_reads_by_vid_t> alt_reads = load_alt_read_metrics(vcf_fname, get_stat(stats, "read_len", "."), workers);
 
@@ -974,7 +990,7 @@ void extract_features(const std::string& vcf_fname, const std::string& stats_fna
             std::string model_name = get_model_name(hdr, record, get_stat(stats, "max_is", chrom), get_stat(stats, "read_len", chrom));
             auto model_it = model_features.find(model_name);
             if (model_it == model_features.end()) throw std::runtime_error("No .features file found for model " + model_name + ".");
-            std::vector<double> values = record_to_features(hdr, record, stats, model_it->second, alt_reads[record->rid]);
+            std::vector<double> values = record_to_features(hdr, record, stats, model_it->second, alt_reads[record->rid], par_regions);
             model_data_t& model = batch[model_name];
             model.record_idxs.push_back(record_idx);
             model.loci.push_back(record->rid);

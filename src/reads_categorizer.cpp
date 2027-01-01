@@ -428,6 +428,17 @@ uint32_t find_median(std::vector<uint32_t>& v) {
     return 0;
 }
 
+void write_par_stats(std::ostream& stats_out) {
+    std::ifstream par_bed(config.par_regions_bed);
+    for (std::string line; std::getline(par_bed, line);) {
+        std::istringstream fields(line);
+        std::string chrom;
+        hts_pos_t start, end;
+        if (fields >> chrom >> start >> end && start < end && config.haploid_contigs.count(chrom))
+            stats_out << "par_end " << chrom << ":" << start << " " << end << "\n";
+    }
+}
+
 int main(int argc, char* argv[]) try {
 
     std::string bam_fname = argv[1];
@@ -601,6 +612,7 @@ int main(int argc, char* argv[]) try {
     	stats_out << "median_depth " << contig_name << " " << median_depth_by_contig[contig_name] << std::endl;
     	stats_out << "max_depth " << contig_name << " " << max_depth_by_contig[contig_name] << std::endl;
     }
+    write_par_stats(stats_out);
     stats_out << "pop_avg_crossing_is . " << sum_is / n_is << std::endl;
 
     std::ofstream crossing_isizes_dist_fout(workdir + "/crossing_isizes.txt");
