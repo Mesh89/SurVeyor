@@ -725,55 +725,16 @@ bool continuous_assembly_overlap(const sv_t& sv, const std::string& left, const 
 
 std::shared_ptr<sv_t> finalize_de_novo_insertion_from_junction(std::shared_ptr<sv_t> chosen_ins, const std::string& full_assembled_seq,
 		std::shared_ptr<insertion_cluster_t> r_cluster, std::shared_ptr<insertion_cluster_t> l_cluster,
-		std::unordered_map<std::string, std::string>& mateseqs, std::unordered_map<std::string, std::string>& matequals, config_t& config) {
+		const config_t& config) {
 
-	int sep = chosen_ins->ins_seq.find("-");
+	size_t sep = chosen_ins->ins_seq.find('-');
 	if (sep != std::string::npos && (sep < config.min_clip_len || chosen_ins->ins_seq.length()-sep-1 < config.min_clip_len)) return NULL; // "-" is too close to the edge
 
-	int assembled_reads_count = 0;
-	// Reads already counted (through their mate, or as half-mapped reads), so that a clipped read is not counted twice.
-	std::set<std::pair<std::string, bool> > counted_reads;
-	auto count_clipped_reads = [&](std::shared_ptr<consensus_t> consensus) {
-		if (!consensus) return;
-		for (std::shared_ptr<bam1_t> read : consensus->clipped_reads) {
-			if (!counted_reads.insert({bam_get_qname(read.get()), bool(read->core.flag & BAM_FREAD1)}).second) continue;
-			std::string read_seq = get_sequence(read.get());
-			ungapped_aln_t ungapped_aln = best_ungapped_aln(read_seq.c_str(), read_seq.length(),
-				full_assembled_seq.c_str(), full_assembled_seq.length(), config.min_clip_len - 1);
-			if (ungapped_aln.mismatch_rate() <= config.max_seq_error) assembled_reads_count++;
-		}
-	};
-
-	StripedSmithWaterman::Filter filter;
 	if (r_cluster->clip_consensus) {
 		ungapped_aln_t ungapped_aln = best_ungapped_aln(r_cluster->clip_consensus->sequence.c_str(), r_cluster->clip_consensus->sequence.length(),
 			full_assembled_seq.c_str(), full_assembled_seq.length(), config.min_clip_len - 1);
 		if (ungapped_aln.mismatch_rate() <= config.max_seq_error) {
 			chosen_ins->rc_consensus = r_cluster->clip_consensus;
-		}
-	}
-	for (std::shared_ptr<bam1_t> read : r_cluster->cluster->reads) {
-		std::string mate_seq = get_mate_seq(read.get(), mateseqs);
-		std::string mate_qual = get_mate_qual(read.get(), matequals);
-		rc(mate_seq);
-		mate_qual = std::string(mate_qual.rbegin(), mate_qual.rend());
-		StripedSmithWaterman::Alignment aln;
-		ungapped_aln_t ungapped_aln = best_ungapped_aln(mate_seq.c_str(), mate_seq.length(),
-			full_assembled_seq.c_str(), full_assembled_seq.length(), config.min_clip_len - 1);
-		counted_reads.insert({bam_get_qname(read.get()), !(read->core.flag & BAM_FREAD1)});
-		if (ungapped_aln.mismatch_rate() <= config.max_seq_error) {
-			assembled_reads_count++;
-		}
-	}
-	for (std::shared_ptr<bam1_t> read : l_cluster->cluster->reads) {
-		std::string mate_seq = get_mate_seq(read.get(), mateseqs);
-		std::string mate_qual = get_mate_qual(read.get(), matequals);
-		StripedSmithWaterman::Alignment aln;
-		ungapped_aln_t ungapped_aln = best_ungapped_aln(mate_seq.c_str(), mate_seq.length(),
-			full_assembled_seq.c_str(), full_assembled_seq.length(), config.min_clip_len - 1);
-		counted_reads.insert({bam_get_qname(read.get()), !(read->core.flag & BAM_FREAD1)});
-		if (ungapped_aln.mismatch_rate() <= config.max_seq_error) {
-			assembled_reads_count++;
 		}
 	}
 	if (l_cluster->clip_consensus) {
@@ -784,44 +745,13 @@ std::shared_ptr<sv_t> finalize_de_novo_insertion_from_junction(std::shared_ptr<s
 		}
 	}
 
-	// start and end of inserted sequence within the full assembled sequence
-	for (bam1_t* read : r_cluster->semi_mapped_reads) {
-		std::string read_seq = get_sequence(read, true);
-		rc(read_seq);
-		ungapped_aln_t ungapped_aln = best_ungapped_aln(read_seq.c_str(), read_seq.length(),
-			full_assembled_seq.c_str(), full_assembled_seq.length(), config.min_clip_len - 1);
-		counted_reads.insert({bam_get_qname(read), bool(read->core.flag & BAM_FREAD1)});
-		if (ungapped_aln.mismatch_rate() <= config.max_seq_error) {
-			assembled_reads_count++;
-		}
-	}
-	for (bam1_t* read : l_cluster->semi_mapped_reads) {
-		std::string read_seq = get_sequence(read, true);
-		ungapped_aln_t ungapped_aln = best_ungapped_aln(read_seq.c_str(), read_seq.length(),
-			full_assembled_seq.c_str(), full_assembled_seq.length(), config.min_clip_len - 1);
-		counted_reads.insert({bam_get_qname(read), bool(read->core.flag & BAM_FREAD1)});
-		if (ungapped_aln.mismatch_rate() <= config.max_seq_error) {
-			assembled_reads_count++;
-		}
-	}
-
-	// A complete insertion is also supported by the reads clipped at its breakpoints; for an incomplete one they only show the breakpoints.
-	if (sep == std::string::npos) {
-		count_clipped_reads(r_cluster->clip_consensus);
-		count_clipped_reads(l_cluster->clip_consensus);
-	}
-
 	chosen_ins->source = "DE_NOVO_ASSEMBLY";
-	if (assembled_reads_count <= 2) {
-		return NULL;
-	}
 	chosen_ins->mh_len = 0; // current value is just a temporary approximation, reset it. genotype will calculate it correctly
 	return chosen_ins;
 }
 
 std::shared_ptr<sv_t> detect_de_novo_insertion_from_junction(std::string& contig_name, chr_seqs_map_t& contigs, const std::string& junction_seq,
 		std::shared_ptr<insertion_cluster_t> r_cluster, std::shared_ptr<insertion_cluster_t> l_cluster,
-		std::unordered_map<std::string, std::string>& mateseqs, std::unordered_map<std::string, std::string>& matequals,
 		StripedSmithWaterman::Aligner& aligner_to_base, config_t& config, stats_t& stats) {
 
 	int extend = 2*(junction_seq.length()-(junction_seq.find('-') != std::string::npos));
@@ -830,7 +760,7 @@ std::shared_ptr<sv_t> detect_de_novo_insertion_from_junction(std::string& contig
 	std::vector<std::shared_ptr<sv_t>> svs = detect_svs_from_junction(contig_name, contigs.get_seq(contig_name), junction_seq, std::string(junction_seq.length(), 'I'), remap_region_start, remap_region_end, remap_region_start, remap_region_end, aligner_to_base, 0, 0, stats, config, junction_remap_mode_t::assembly, -1, 1000, nullptr, true);
 	for (std::shared_ptr<sv_t> sv : svs) {
 		if (sv->svtype() == "INS" && sv->svsize() >= config.min_assembled_ins_size) {
-			return finalize_de_novo_insertion_from_junction(sv, junction_seq, r_cluster, l_cluster, mateseqs, matequals, config);
+			return finalize_de_novo_insertion_from_junction(sv, junction_seq, r_cluster, l_cluster, config);
 		}
 	}
 	return NULL;
@@ -844,7 +774,7 @@ std::shared_ptr<sv_t> detect_de_novo_insertion(std::string& contig_name, chr_seq
 		config_t& config, stats_t& stats, const hp_tail_quality_model_t& hp_tail_quality_model, open_samFile_t* flank_bam, std::string& junction_seq, std::vector<std::string>& selected_contigs, std::vector<assembly_read_t>& assembly_reads, bool* rejected_overlap = nullptr) {
     if (rejected_overlap) *rejected_overlap = false;
 
-	junction_seq.clear(); // Set only when the selected insertion passes the support checks.
+	junction_seq.clear(); // Set only when an insertion is selected.
 	selected_contigs.clear();
 	char* contig_seq = contigs.get_seq(contig_name);
 	int contig_len = contigs.get_len(contig_name);
@@ -977,9 +907,9 @@ std::shared_ptr<sv_t> detect_de_novo_insertion(std::string& contig_name, chr_seq
 		}
 	}
 
-	if (chosen_ins != NULL) chosen_ins = finalize_de_novo_insertion_from_junction(chosen_ins, full_assembled_seq, r_cluster, l_cluster, mateseqs, matequals, config);
+	if (chosen_ins != NULL) chosen_ins = finalize_de_novo_insertion_from_junction(chosen_ins, full_assembled_seq, r_cluster, l_cluster, config);
 	if (chosen_ins == NULL && assembled_sequences.size() > 8) {
-		std::shared_ptr<sv_t> third_ins = detect_de_novo_insertion_from_junction(contig_name, contigs, assembled_sequences[2], r_cluster, l_cluster, mateseqs, matequals, aligner_to_base, config, stats);
+		std::shared_ptr<sv_t> third_ins = detect_de_novo_insertion_from_junction(contig_name, contigs, assembled_sequences[2], r_cluster, l_cluster, aligner_to_base, config, stats);
 		if (third_ins != NULL && !third_ins->incomplete_ins_seq()) {
 			bool valid_anchors = true;
 			for (const auto& anchor : {third_ins->left_anchor_aln, third_ins->right_anchor_aln}) {
