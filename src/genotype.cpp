@@ -1529,14 +1529,37 @@ int main(int argc, char* argv[]) {
         throw std::runtime_error("Failed to read the VCF header.");
     }
 
-    bcf1_t* vcf_record = bcf_init();
+    // Parsing the text of the records is the slowest part of reading them, so read a batch of lines and parse it with all threads. HTSlib uses the header as a buffer when parsing, so each thread needs a copy.
+    // The batch is small so that the parsed records are still in the CPU cache when they are converted to SVs, which is left to this thread because it is slower when many threads allocate memory.
+    if (config.threads > 1 && hts_set_threads(in_vcf_file, std::min(config.threads, 4)) != 0) throw std::runtime_error("Failed to enable VCF decompression threads for " + in_vcf_fname);
+    std::vector<bcf_hdr_t*> parsing_headers;
+    for (int i = 0; i < config.threads; i++) parsing_headers.push_back(bcf_hdr_dup(in_vcf_header));
+    std::vector<kstring_t> lines(1000, kstring_t(KS_INITIALIZE));
+    std::vector<bcf1_t*> vcf_records;
+    for (size_t i = 0; i < lines.size(); i++) vcf_records.push_back(bcf_init());
+    ctpl::thread_pool parsing_pool(config.threads); // after the buffers that its threads use, so that it is destroyed before them
+    auto read_batch = [&]() {
+        size_t n = 0;
+        while (n < lines.size() && hts_getline(in_vcf_file, KS_SEP_LINE, &lines[n]) >= 0) n++;
+        std::vector<std::future<void>> parsers;
+        for (int t = 0; t < config.threads; t++) parsers.push_back(parsing_pool.push([&, t, n](int thread_id) {
+            for (size_t i = t; i < n; i += config.threads) {
+                if (vcf_parse(&lines[i], parsing_headers[thread_id], vcf_records[i]) != 0) throw std::runtime_error("Failed to parse a record of " + in_vcf_fname);
+                bcf_unpack(vcf_records[i], BCF_UN_ALL);
+            }
+        }));
+        for (auto& parser : parsers) parser.get();
+        return n;
+    };
+
     std::unordered_map<std::string, std::vector<std::shared_ptr<sv_t>>> hp_by_chr;
     std::unordered_map<std::string, std::vector<std::shared_ptr<deletion_t>>> dels_by_chr;
     std::unordered_map<std::string, std::vector<std::shared_ptr<duplication_t>>> dups_by_chr;
     std::unordered_map<std::string, std::vector<std::shared_ptr<insertion_t>>> inss_by_chr;
     std::unordered_map<std::string, std::vector<std::shared_ptr<inversion_t>>> invs_by_chr;
     std::unordered_map<std::string, std::shared_ptr<sv_t>> shared_aux_indels;
-    while (bcf_read(in_vcf_file, in_vcf_header, vcf_record) == 0) {
+    while (size_t n_records = read_batch()) for (size_t i = 0; i < n_records; i++) {
+        bcf1_t* vcf_record = vcf_records[i];
         std::shared_ptr<sv_t> sv = bcf_to_sv(in_vcf_header, vcf_record);
         if (sv == nullptr) {
             std::cout << "Ignoring SV of unsupported type: " << vcf_record->d.id << std::endl; 
@@ -1571,6 +1594,10 @@ int main(int argc, char* argv[]) {
         if (retained) evidence_svs_by_contig[contig_map.get_id(sv->chr)].push_back(sv.get());
     }
     std::unordered_map<std::string, std::shared_ptr<sv_t>>().swap(shared_aux_indels);
+    parsing_pool.stop(true);
+    for (bcf_hdr_t* header : parsing_headers) bcf_hdr_destroy(header);
+    for (kstring_t& line : lines) ks_free(&line);
+    for (bcf1_t* record : vcf_records) bcf_destroy(record);
 
     // Fit once per genotype invocation, with identical inputs in both passes.
     const hp_dosage::model_t dosage(workdir + "/hp_calibration.tsv", hp_stutter_profile);
@@ -1850,7 +1877,6 @@ int main(int argc, char* argv[]) {
     if (bcf_idx_save(out_vcf_file) != 0) throw std::runtime_error("Failed to save VCF index " + out_vcf_index_fname);
     delete[] imap;
 
-    bcf_destroy(vcf_record);
     bcf_hdr_destroy(out_vcf_header);
     bcf_hdr_destroy(in_vcf_header);
     bcf_close(in_vcf_file);
