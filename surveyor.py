@@ -88,6 +88,9 @@ generate_training_data_parser.add_argument('simple_repeat_bed', help='BED file w
 generate_training_data_parser.add_argument('reference', help='Reference genome in FASTA format.')
 generate_training_data_parser.add_argument('samplename', help='Name of the sample used in the call command.')
 generate_training_data_parser.add_argument('--unreliable-gts', help='File with list of ID of variants with unreliable genotypes, to be set to ./1 if found')
+generate_training_data_parser.add_argument('--unsupported-contigs', metavar='FILE',
+                                           help='Set 0/0 training labels to ./. on these contigs. Supply one contig name per line '
+                                                'from the benchmark donor, including for mutual genotyping.')
 generate_training_data_parser.add_argument('--restrict-to-bed', help='Restrict the training data VCF to indels fully contained in an interval from this BED file.')
 generate_training_data_parser.add_argument('--use-reassigned-training-data', action='store_true',
                                            help='Use reassigned training data if present. Requires training-data.reassigned.vcf.gz '
@@ -206,18 +209,38 @@ def parse_bed_regions(bed_fname):
              (bed_fname, exc))
     return regions
 
-def copy_vcf(in_vcf_fname, out_vcf_fname, extra_header_lines=()):
+def read_unsupported_contigs(path):
+    contigs = set()
+    try:
+        with open(path) as contig_file:
+            for line_no, line in enumerate(contig_file, start=1):
+                name = line.strip()
+                if not name or name.startswith("#"):
+                    continue
+                if len(name.split()) != 1:
+                    fail("Error: expected one contig name at %s line %d." % (path, line_no))
+                contigs.add(name)
+    except OSError as exc:
+        fail("Error: could not read unsupported contigs file %s: %s." % (path, exc))
+    return contigs
+
+def copy_vcf(in_vcf_fname, out_vcf_fname, extra_header_lines=(), regions=None, unsupported_contigs=None):
+    unsupported_ids = set()
     with pysam.VariantFile(in_vcf_fname) as in_vcf:
         header = in_vcf.header.copy()
         for header_line in extra_header_lines:
             header.add_line(header_line)
 
         with pysam.VariantFile(out_vcf_fname, 'wz', header=header) as out_vcf:
-            for record in in_vcf:
+            records = records_in_regions(in_vcf, regions) if regions else in_vcf
+            for record in records:
                 out_vcf.write(record)
+                if unsupported_contigs and record.contig in unsupported_contigs:
+                    unsupported_ids.add(record.id)
+    return unsupported_ids
 
 # This function assumes that the input VCF is sorted by coordinate
-def restrict_vcf_to_regions_sweep(in_vcf_fname, out_vcf_fname, regions, extra_header_lines=()):
+def records_in_regions(records, regions):
     regions_by_contig = {}
     for _, contig_name, start, end in regions:
         regions_by_contig.setdefault(contig_name, []).append((start, end))
@@ -232,31 +255,24 @@ def restrict_vcf_to_regions_sweep(in_vcf_fname, out_vcf_fname, regions, extra_he
                 merged_regions.append((start, end))
         regions_by_contig[contig_name] = merged_regions
 
-    with pysam.VariantFile(in_vcf_fname) as in_vcf:
-        header = in_vcf.header.copy()
-        for header_line in extra_header_lines:
-            header.add_line(header_line)
-
-        with pysam.VariantFile(out_vcf_fname, 'wz', header=header) as out_vcf:
-            current_contig = None
-            current_regions = []
+    current_contig = None
+    current_regions = []
+    current_region_idx = 0
+    for record in records:
+        if record.contig != current_contig:
+            current_contig = record.contig
+            current_regions = regions_by_contig.get(current_contig, [])
             current_region_idx = 0
 
-            for record in in_vcf:
-                if record.contig != current_contig:
-                    current_contig = record.contig
-                    current_regions = regions_by_contig.get(current_contig, [])
-                    current_region_idx = 0
+        while current_region_idx < len(current_regions) and current_regions[current_region_idx][1] <= record.start:
+            current_region_idx += 1
 
-                while current_region_idx < len(current_regions) and current_regions[current_region_idx][1] <= record.start:
-                    current_region_idx += 1
+        if current_region_idx == len(current_regions):
+            continue
 
-                if current_region_idx == len(current_regions):
-                    continue
-
-                region_start, region_end = current_regions[current_region_idx]
-                if region_start <= record.start and record.stop <= region_end:
-                    out_vcf.write(record)
+        region_start, region_end = current_regions[current_region_idx]
+        if region_start <= record.start and record.stop <= region_end:
+            yield record
 
 def validate_bam_reference_compatibility(bam_fname, reference_fname, sampling_regions_fname=None):
     skip_hint = " You can bypass this check with --skip-bam-ref-validation. This is generally discouraged. Only use it if you are sure this will not cause problems downstream."
@@ -590,17 +606,17 @@ elif cmd_args.command == 'generate-training-data':
     restrict_to_bed_regions = None
     if cmd_args.restrict_to_bed:
         restrict_to_bed_regions = parse_bed_regions(cmd_args.restrict_to_bed)
+    unsupported_contigs = read_unsupported_contigs(cmd_args.unsupported_contigs) if cmd_args.unsupported_contigs else None
 
     mkdir(cmd_args.outdir)
     sample_training_data_vcf = os.path.join(cmd_args.outdir, cmd_args.samplename + ".vcf.gz")
     sample_ins_to_dup_training_data_vcf = os.path.join(cmd_args.outdir, cmd_args.samplename + ".INS_TO_DUP.vcf.gz")
     command_header_lines = ["##SurVeyorCommand=" + shlex.join(sys.argv)]
-    if restrict_to_bed_regions:
-        restrict_vcf_to_regions_sweep(source_training_data_vcf, sample_training_data_vcf, restrict_to_bed_regions, command_header_lines)
-        restrict_vcf_to_regions_sweep(source_ins_to_dup_training_data_vcf, sample_ins_to_dup_training_data_vcf, restrict_to_bed_regions, command_header_lines)
-    else:
-        copy_vcf(source_training_data_vcf, sample_training_data_vcf, command_header_lines)
-        copy_vcf(source_ins_to_dup_training_data_vcf, sample_ins_to_dup_training_data_vcf, command_header_lines)
+    # compare labels the main VCF. INS_TO_DUP companions use the same IDs and labels.
+    unsupported_cids = copy_vcf(source_training_data_vcf, sample_training_data_vcf, command_header_lines,
+                                regions=restrict_to_bed_regions, unsupported_contigs=unsupported_contigs)
+    copy_vcf(source_ins_to_dup_training_data_vcf, sample_ins_to_dup_training_data_vcf, command_header_lines,
+             regions=restrict_to_bed_regions)
     shutil.copyfile(cmd_args.workdir + "/stats.txt", os.path.join(cmd_args.outdir, cmd_args.samplename + ".stats"))
 
     # if training-data.reassigned.vcf.gz and training-data.reassigned.INS_TO_DUP.vcf.gz are present,
@@ -677,7 +693,9 @@ elif cmd_args.command == 'generate-training-data':
         for line in tmp_gts_file:
             fields = line.strip().split()
             id, gt, perfect, cnu = fields[0], fields[1], fields[2], fields[3]
-            if id in unreliable_cids and "1" in gt:
+            if gt == "0/0" and id in unsupported_cids:
+                gt = "./."
+            elif id in unreliable_cids and "1" in gt:
                 gt = "./."
                 perfect = "0"
             final_gts_file.write("%s %s %s %s\n" % (id, gt, perfect, cnu))
