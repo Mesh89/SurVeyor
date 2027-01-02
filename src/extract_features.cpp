@@ -23,6 +23,7 @@ const int GENOTYPE_CONSENSUS_EXTENSION = 500;
 const bool USE_HP_SPECIFIC_PATH = true;
 
 using stats_t = std::unordered_map<std::string, std::unordered_map<std::string, int>>;
+const std::string PAR_DEPTH_KEY = ""; // Separate from the global "." fallback.
 struct par_region_t {
     std::string chrom;
     int64_t start, end;
@@ -133,6 +134,38 @@ std::vector<std::string> split(const std::string& str, char delim) {
     return fields;
 }
 
+double median(std::vector<double>& values) {
+    std::sort(values.begin(), values.end());
+    return (values[(values.size()-1)/2]+values[values.size()/2])/2;
+}
+
+void normalise_depth_stats(stats_t& stats) {
+    auto& mins = stats["min_depth"];
+    auto& maxs = stats["max_depth"];
+    const auto& medians = stats["median_depth"];
+    const auto& haploid = stats["haploid_contig"];
+    std::vector<double> min_ratios, max_ratios, diploid_depths;
+    for (const auto& entry : medians) {
+        const std::string& chrom = entry.first;
+        double depth = entry.second;
+        if (chrom == "." || depth <= 0 || haploid.count(chrom)) continue;
+        diploid_depths.push_back(depth);
+        if (!mins.count(chrom) || !maxs.count(chrom) || mins.at(chrom) <= 0 || mins.at(chrom) > depth || maxs.at(chrom) < depth) continue;
+        min_ratios.push_back(mins.at(chrom)/depth);
+        max_ratios.push_back(maxs.at(chrom)/depth);
+    }
+    if (min_ratios.empty()) return;
+    double r_min = median(min_ratios), r_max = median(max_ratios);
+    double par_depth = median(diploid_depths);
+    mins[PAR_DEPTH_KEY] = std::round(r_min*par_depth);
+    maxs[PAR_DEPTH_KEY] = std::round(r_max*par_depth);
+    for (const auto& entry : medians) {
+        if (entry.first == "." || entry.second <= 0) continue;
+        mins[entry.first] = std::round(r_min*entry.second);
+        maxs[entry.first] = std::round(r_max*entry.second);
+    }
+}
+
 stats_t load_stats(const std::string& fname, std::vector<par_region_t>& par_regions) {
     std::ifstream in(fname);
     if (!in) throw std::runtime_error("Failed to open stats file " + fname + ".");
@@ -143,8 +176,9 @@ stats_t load_stats(const std::string& fname, std::vector<par_region_t>& par_regi
         if (stat == "par_end") {
             size_t sep = key.rfind(':');
             par_regions.push_back({key.substr(0, sep), std::stoll(key.substr(sep+1)), value});
-        } else stats[stat][key] = value;
+        } else if ((stat != "min_depth" && stat != "max_depth") || value > 0) stats[stat][key] = value;
     }
+    normalise_depth_stats(stats);
     return stats;
 }
 
@@ -589,7 +623,7 @@ std::vector<double> record_to_features(bcf_hdr_t* hdr, bcf1_t* record, const sta
     std::string depth_chrom = bcf_seqname(hdr, record);
     for (const auto& par : par_regions) {
         if (depth_chrom == par.chrom && record->pos < par.end && record_stop(record) > par.start) {
-            depth_chrom = ".";
+            depth_chrom = PAR_DEPTH_KEY;
             break;
         }
     }
