@@ -25,6 +25,7 @@
 #include "vcf_utils.h"
 #include "utils.h"
 #include "consensus.h"
+#include "repeat_consensus.h"
 #include "hp_mismatch_rate_thresholds.h"
 #include "coarse_coverage.h"
 #include "../libs/cptl_stl.h"
@@ -980,9 +981,151 @@ struct consensus_window_t {
     size_t cluster_read_visits = 0;
     bool last_window = false;
     std::vector<std::unique_ptr<consensus_t>> consensuses;
+    // Separate until ordinary stacks finish consolidation, so a new repeat
+    // length cannot overwrite the existing allele or consume its READ evidence.
+    std::map<repeat_stack::edit_t, std::unique_ptr<consensus_t>> repeat_consensuses;
 
     consensus_window_t(int contig_id, std::string contig_name, hts_pos_t end) : contig_id(contig_id), contig_name(contig_name), end(end) {}
 };
+
+namespace repeat_stack {
+
+// Keep only the continuous, ungapped part of this read that crosses the
+// entire shift interval. It supplies an offset, never bases from the guide.
+struct block_t {
+    int x, y, size;
+};
+block_t spanning_block(const vote_t& vote, const bases_t& target, int left, int right) {
+    profile_t query(vote.query);
+    std::unique_ptr<s_align, decltype(&align_destroy)> aln(
+        ssw_align(query.profile.get(), target.data(), target.size(), 8, 2, 1, 0, 0, 0), align_destroy);
+    if (!aln || aln->score1 != vote.score || aln->ref_begin1 < 0 || aln->read_begin1 < 0) return {};
+    int x = aln->ref_begin1, y = aln->read_begin1;
+    for (int i = 0; i < aln->cigarLen; ++i) {
+        int op = bam_cigar_op(aln->cigar[i]), n = bam_cigar_oplen(aln->cigar[i]);
+        if (op == BAM_CMATCH && x < left && x + n > right) return {x, y, n};
+        if (bam_cigar_type(op) & 1) y += n;
+        if (bam_cigar_type(op) & 2) x += n;
+    }
+    return {};
+}
+
+using members_t = std::map<std::tuple<string, int, hts_pos_t, hts_pos_t>, bam1_t*>;
+
+std::unique_ptr<consensus_t> stack(const locus_t& locus, const candidate_t& group, const members_t& records,
+                                   const consensus_window_t& window, clip_read_cache_t& read_cache) {
+    string guide = render(locus.ref, group.left, group.right, group.edit);
+    auto target = encode(guide);
+    // The tested interval spans every equivalent placement of this gap.
+    int left = group.edit.begin - group.left, right = int(guide.size()) - locus.flank;
+    if (left < locus.flank || group.right == locus.length || right <= left) return {};
+    vector<int> margins(group.votes.size());
+    std::deque<bam1_t*> members;
+    vector<string> seqs;
+    vector<const uint8_t*> quals;
+    vector<hts_pos_t> offsets;
+    int first = left, fw = 0, rv = 0, mapq = 0;
+    for (size_t i = 0; i < group.votes.size(); ++i) {
+        const auto& v = group.votes[i];
+        if (v.margin <= 0) continue;
+        auto part = spanning_block(v, target, left, right);
+        if (!part.size) continue;
+        auto* b = records.at({v.name, v.flags, v.start, v.mate});
+        margins[i] = v.margin;
+        seqs.push_back(get_sequence(b).substr(part.y, part.size));
+        quals.push_back(read_cache.qualities(b).data() + part.y);
+        offsets.push_back(part.x);
+        first = std::min(first, part.x);
+        members.push_back(b);
+        if (bam_is_rev(b)) ++rv;
+        else ++fw;
+        mapq = std::max(mapq, int(b->core.qual));
+    }
+    if (!independent(group.votes, margins)) return {};
+    // The guide has no vote. In particular a gap or an N in a read cannot
+    // be filled from the tested haplotype.
+    for (auto& pos : offsets) pos -= first;
+    auto con = build_positional_consensus(seqs, quals, offsets, true);
+    int begin = left - first, end_shift = right - first;
+    if (con.seq.compare(begin, right - left, guide, left, right - left) != 0) return {};
+    if (*std::min_element(con.coverage.begin() + begin, con.coverage.begin() + end_shift) < min_support) return {};
+    int n = con.seq.size(), lo = 0, hi = n;
+    while (lo < n && con.coverage[lo] < 2) ++lo;
+    while (hi > lo && con.coverage[hi - 1] < 2) --hi;
+    int border = locus.config.min_clip_len;
+    if (begin - lo < border || hi - end_shift < border) return {};
+
+    // Do not build a second copy of a sequence already resolved by this window.
+    string probe = con.seq.substr(begin - border, right - left + 2 * border);
+    for (const auto& old : window.consensuses) {
+        if (old->start <= group.edit.begin && old->end >= group.edit.end && old->sequence.find(probe) != string::npos) return {};
+    }
+    hts_pos_t start = group.left + first, end = group.right - (int(guide.size()) - first - n);
+    auto side = classify_consensus_against_ref(contigs.get_seq(window.contig_name), locus.length, start, end,
+                                               con.seq.substr(lo, hi - lo), locus.config);
+    if (side == consensus_ref_classification_t::ALIGNS_WELL) return {};
+    bool lc = side == consensus_ref_classification_t::LEFT;
+    auto bounds = choose_mate_window_bounds(members, lc, start, end);
+    if (bounds.first >= bounds.second) return {};
+    // Both anchors are present. This is an internal discrepancy, even if
+    // individual alignments ended with a soft clip.
+    std::unique_ptr<consensus_t> result(new consensus_t(lc, start, lc ? start : end, end, con.seq, con.qual,
+                                                        fw, rv, 0, mapq, lo, n - hi));
+    result->is_hsr = true;
+    result->other_bp_lower_boundary = bounds.first;
+    result->other_bp_upper_boundary = bounds.second;
+    result->cigar_indel_lengths = construction_read_indel_lengths(members);
+    return result;
+}
+
+void build(consensus_window_t& window, clip_read_cache_t& read_cache) {
+    if (config.min_sv_size >= limit || window.reads.size() < min_support) return;
+    locus_t locus{contigs.get_seq(window.contig_name), contigs.get_len(window.contig_name), stats.read_len + config.min_clip_len, config};
+    // Use the same reads the ordinary builder admitted, including clipped
+    // ends. A CIGAR gap or two clips in a tandem run can suggest a length.
+    // Only an independent three-fragment vote can form a stack.
+    members_t records;
+    vector<read_t> reads;
+    std::map<edit_t, bool> proposals;
+    for (const auto& r : window.reads) {
+        auto* b = r->read;
+        if (b->core.flag & (BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FUNMAP | BAM_FDUP | BAM_FQCFAIL)) continue;
+        if (b->core.qual < config.min_stable_mapq || b->core.qual == 255 || b->core.l_qseq < 30 || b->core.l_qseq > locus.flank ||
+            std::strcmp(bam_get_qname(b), "*") == 0) continue;
+        auto key = std::make_tuple(bam_get_qname(b), int(b->core.flag), b->core.pos, b->core.mpos);
+        if (!records.emplace(key, b).second) continue;
+        reads.emplace_back(b);
+        nominate(locus, reads.back().seq, b->core.pos, 0, bam_get_cigar(b), b->core.n_cigar, true, proposals);
+    }
+    if (reads.size() < min_support) return;
+    std::sort(reads.begin(), reads.end(), [](const read_t& a, const read_t& b) {
+        return std::tie(a.start, a.name, a.flags) < std::tie(b.start, b.name, b.flags);
+    });
+    propose_runs(locus, reads, 0, locus.length, proposals);
+    // Only ambiguous placements need the second alignment. Require at
+    // least one anchor length of identical right-shifts.
+    vector<candidate_t> groups;
+    window_t cache;
+    int n = std::max(1, int(config.min_clip_len));
+    for (const auto& kv : proposals) {
+        const auto& e = kv.first;
+        if (e.end + n > locus.length || region_touches_excessive_coverage(window.contig_name, e.begin, e.end + n, coverage_tracks)) continue;
+        string unit = e.inserted.empty() ? string(locus.ref + e.begin, e.end - e.begin) : e.inserted;
+        // Apply the same scope to direct CIGAR gaps and inferred repeat lengths.
+        if (unit.find_first_not_of(unit.front()) == string::npos) continue;
+        int shift = 0;
+        while (shift < n && locus.ref[e.end + shift] == unit[shift % unit.size()]) ++shift;
+        if (shift == n) assess(locus, reads, e, kv.second, cache, groups);
+    }
+    resolve(locus.ref, groups);
+    for (const auto& g : groups) {
+        if (!g.selected) continue;
+        auto con = stack(locus, g, records, window, read_cache);
+        if (!con) continue;
+        window.repeat_consensuses.emplace(g.edit, std::move(con));
+    }
+}
+} // namespace repeat_stack
 
 std::shared_ptr<consensus_window_t> build_consensuses(int id, std::shared_ptr<consensus_window_t> window, const hp_mismatch_rate_thresholds_t* hp_mismatch_rate_thresholds) {
     // The sample model is immutable; only calibration-bin lookups outlive this window.
@@ -1019,13 +1162,18 @@ std::shared_ptr<consensus_window_t> build_consensuses(int id, std::shared_ptr<co
     for (size_t i = 0; i < used_for_consensus.size(); i++) {
         if (used_for_consensus[i]) window->reads[window->retired_reads+i]->used_for_consensus = true;
     }
+    // This retry reads the same immutable BAM records. Only the ordinary
+    // clustering pass owns the used_for_consensus flags.
+    repeat_stack::build(*window, read_cache);
     for (auto& read : window->reads) read->finish_use(window->contig_id, window->contig_name, &read_cache);
     // Completed windows retain only consensus results, not BAM records or read slots.
     std::vector<std::shared_ptr<clip_read_t>>().swap(window->reads);
     return window;
 }
 
-void write_consensuses(std::string contig_name, std::string clip_fname, std::vector<consensus_t*>& lc_consensuses, std::vector<consensus_t*>& rc_consensuses) {
+void write_consensuses(std::string contig_name, std::string clip_fname,
+                       std::vector<consensus_t*>& lc_consensuses, std::vector<consensus_t*>& rc_consensuses,
+                       std::vector<consensus_t*>& repeats) {
     std::ofstream clip_fout(clip_fname);
 
     filter_fully_contained(rc_consensuses);
@@ -1037,8 +1185,12 @@ void write_consensuses(std::string contig_name, std::string clip_fname, std::vec
     filter_poly_g_tail_consensuses(rc_consensuses, contigs.get_seq(contig_name), contigs.get_len(contig_name), config);
     filter_poly_g_tail_consensuses(lc_consensuses, contigs.get_seq(contig_name), contigs.get_len(contig_name), config);
 
-    enforce_max_ploidy(rc_consensuses, 8);
-    enforce_max_ploidy(lc_consensuses, 8);
+    // Give the ordinary stacks priority at the same per-side ploidy cap.
+    filter_poly_g_tail_consensuses(repeats, contigs.get_seq(contig_name), contigs.get_len(contig_name), config);
+    std::vector<consensus_t*> extra_left, extra_right;
+    route_consensuses(repeats, extra_left, extra_right);
+    enforce_max_ploidy(rc_consensuses, 8, extra_right);
+    enforce_max_ploidy(lc_consensuses, 8, extra_left);
 
     if (lc_consensuses.empty() && rc_consensuses.empty()) return;
 
@@ -1181,25 +1333,36 @@ int main(int argc, char* argv[]) {
         }
         // Every window on this contig has finished. Restore the original order for
         // consensus postprocessing; unused reads were handled by their last user.
-        std::vector<consensus_t*> lc_consensuses, rc_consensuses;
+        std::vector<consensus_t*> lc_consensuses, rc_consensuses, repeats;
+        std::map<repeat_stack::edit_t, std::unique_ptr<consensus_t>> best_repeat;
         for (auto& result : results.windows) {
             for (auto& consensus : result->consensuses) {
                 if (consensus->left_clipped) lc_consensuses.push_back(consensus.release());
                 else rc_consensuses.push_back(consensus.release());
             }
+            // The active cluster straddles scheduling boundaries. Keep the
+            // strongest stack per shift-normalized edit, in scan order on ties.
+            for (auto& entry : result->repeat_consensuses) {
+                auto& best = best_repeat[entry.first];
+                if (!best || entry.second->reads() > best->reads()) best = std::move(entry.second);
+            }
             result.reset();
         }
+        for (auto& entry : best_repeat) repeats.push_back(entry.second.release());
         int contig_id = window->contig_id;
         size_t window_count = results.windows.size();
-        postprocessing_futures.push_back(thread_pool.push([&, contig_id, window_count](int id, std::string contig_name, std::string clip_fname, std::vector<consensus_t*>& lc_consensuses, std::vector<consensus_t*>& rc_consensuses) {
+        postprocessing_futures.push_back(thread_pool.push([&, contig_id, window_count](int id, std::string contig_name, std::string clip_fname,
+                       std::vector<consensus_t*>& lc_consensuses, std::vector<consensus_t*>& rc_consensuses,
+                       std::vector<consensus_t*>& repeats) {
             try {
-                write_consensuses(contig_name, clip_fname, lc_consensuses, rc_consensuses);
+                write_consensuses(contig_name, clip_fname, lc_consensuses, rc_consensuses, repeats);
                 finish_read_contig(contig_id, window_count, false);
             } catch (...) {
                 report_failure(std::current_exception());
                 throw;
             }
-        }, window->contig_name, workspace + "/consensuses/" + std::to_string(window->contig_id) + ".txt", std::move(lc_consensuses), std::move(rc_consensuses)));
+        }, window->contig_name, workspace + "/consensuses/" + std::to_string(window->contig_id) + ".txt",
+           std::move(lc_consensuses), std::move(rc_consensuses), std::move(repeats)));
         results.windows.clear();
     };
     auto submit_window = [&](std::shared_ptr<consensus_window_t> window) {
@@ -1375,4 +1538,5 @@ int main(int argc, char* argv[]) {
     bcf_close(sv_vcf_fout);
     bcf_destroy(sv_vcf_record);
     bcf_hdr_destroy(sv_vcf_header);
+    return 0;
 }

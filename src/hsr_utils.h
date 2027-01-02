@@ -404,18 +404,20 @@ void merge_overlapping_clusters(std::vector<consensus_t*>& consensuses, int min_
 	consensuses.swap(merged);
 }
 
-void enforce_max_ploidy(std::vector<consensus_t*>& consensuses, int max_ploidy) {
+void enforce_max_ploidy(std::vector<consensus_t*>& consensuses, int max_ploidy, std::vector<consensus_t*>& extra) {
 
 	int contig_len = 0;
 	for (consensus_t* c : consensuses) {
 		if (c->end > contig_len) contig_len = c->end;
 	}
 
+	for (auto* c : extra) contig_len = std::max<int>(contig_len, c->end);
 	SegTree segtree(contig_len+1);
 	std::vector<consensus_t*> retained;
-	std::sort(consensuses.begin(), consensuses.end(), [](consensus_t* c1, consensus_t* c2) {
-		return c1->reads() > c2->reads();
-	});
+	auto stronger = [](consensus_t* a, consensus_t* b) { return a->reads() > b->reads(); };
+	std::sort(consensuses.begin(), consensuses.end(), stronger);
+	std::stable_sort(extra.begin(), extra.end(), stronger);
+	consensuses.insert(consensuses.end(), extra.begin(), extra.end());
 	for (consensus_t* c : consensuses) {
 		if (!segtree.any_ge(c->start, c->end, max_ploidy)) {
 			segtree.add(c->start, c->end, 1);
