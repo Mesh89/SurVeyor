@@ -3,7 +3,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <deque>
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
@@ -34,6 +33,7 @@
 #include "../libs/cptl_stl.h"
 #include "../libs/ssw_selected.h"
 #include "vcf_utils.h"
+#include "parallel_vcf.h"
 #include "stat_tests.h"
 #include "reference_guided_assembly.h"
 #include "SegTree.h"
@@ -1631,18 +1631,12 @@ int main(int argc, char* argv[]) {
     }
 
     int* imap = NULL;
-    htsFile* out_vcf_file = bcf_open(out_vcf_fname.c_str(), "wz");
-    if (out_vcf_file == NULL) throw std::runtime_error("Unable to open file " + out_vcf_fname + ".");
-    if (config.threads > 1 && hts_set_threads(out_vcf_file, std::min(config.threads, 32)) != 0) throw std::runtime_error("Failed to enable VCF compression threads for " + out_vcf_fname);
     bcf_hdr_t* out_vcf_header = bcf_subset_header(in_vcf_header, sample_name, imap);
     add_fmt_tags(out_vcf_header);
     bcf_hdr_remove(out_vcf_header, BCF_HL_FMT, "SVHPF");
     bcf_hdr_append(out_vcf_header, "##FORMAT=<ID=SVHPF,Number=1,Type=String,Description=\"Homopolymer dosage in the order HP_HOM_POSTERIOR|HP_HOM_LOGLIK_DIFF|HP_EFFECTIVE_DEPTH\">");
-    if (bcf_hdr_write(out_vcf_file, out_vcf_header) != 0) {
-        throw std::runtime_error("Failed to write the VCF header to " + out_vcf_fname);
-    }
-    std::string out_vcf_index_fname = out_vcf_fname + ".tbi";
-    if (bcf_idx_init(out_vcf_file, out_vcf_header, 0, out_vcf_index_fname.c_str()) != 0) throw std::runtime_error("Failed to initialize VCF index " + out_vcf_index_fname);
+    vcf_workers_t workers(config.threads);
+    vcf_writer_t writer(out_vcf_fname, out_vcf_header, workers);
 
     if (sv_consensus_cache::cache().active()) {
         for (int contig_id = 0; contig_id < contig_map.size(); contig_id++) {
@@ -1654,15 +1648,8 @@ int main(int argc, char* argv[]) {
             for (const auto& sv : invs_by_chr[contig_name]) svs.push_back(sv.get());
             sv_consensus_cache::cache().prepare(contig_name, contig_id, svs);
         }
+        workers.run_blocks(contig_map.size(), 1, [](size_t contig_id, size_t) { sv_consensus_cache::cache().read(contig_map.get_name(contig_id)); });
     }
-
-    // Output blocks outlive the pool because its tasks capture them by reference.
-    struct output_block_t {
-        std::vector<sv_t*> svs;
-        char* chr_seq;
-        hts_pos_t chr_len;
-    };
-    std::vector<output_block_t> output_blocks;
 
     first_load = std::vector<std::once_flag>(contig_map.size());
     first_acquire.assign(contig_map.size(), true);
@@ -1808,6 +1795,7 @@ int main(int argc, char* argv[]) {
         futures[i].get();
     }
     futures.clear();
+    thread_pool.stop(true);
     // if (reassign_evidence) {
     //     for (int contig_id = 0; contig_id < contig_map.size(); contig_id++) {
     //         std::string contig_name = contig_map.get_name(contig_id);
@@ -1817,8 +1805,12 @@ int main(int argc, char* argv[]) {
     //     }
     // }
 
-    // Update records in parallel, retaining VCF order for the writer.
-    const size_t UPDATE_BLOCK_SIZE = 256;
+    struct output_record_t {
+        sv_t* sv;
+        char* chr_seq;
+        hts_pos_t chr_len;
+    };
+    std::vector<output_record_t> output_records; // in VCF order
     bool translation_ready = false;
     int n_seqs;
     const char** seqnames = bcf_hdr_seqnames(in_vcf_header, &n_seqs);
@@ -1836,53 +1828,35 @@ int main(int argc, char* argv[]) {
 
         if (contig_svs.empty()) continue;
         if (!translation_ready) {
-            // bcf_translate lazily writes its mapping into the shared input header.
+            // bcf_translate lazily writes its mapping into the shared input header, and vcf_format a cache into the output header.
             std::unique_ptr<bcf1_t, decltype(&bcf_destroy)> record(bcf_dup(contig_svs.front()->vcf_entry), &bcf_destroy);
             if (!record || bcf_translate(out_vcf_header, in_vcf_header, record.get()) != 0) throw std::runtime_error("Failed to initialize VCF header translation.");
+            vcf_lines_t().add(out_vcf_header, record.get());
             translation_ready = true;
         }
         char* chr_seq = chr_seqs.get_seq(contig_name);
         hts_pos_t chr_len = chr_seqs.get_len(contig_name);
-        for (size_t begin = 0; begin < contig_svs.size(); begin += UPDATE_BLOCK_SIZE) {
-            std::vector<sv_t*> block_svs;
-            size_t end = std::min(begin + UPDATE_BLOCK_SIZE, contig_svs.size());
-            for (size_t j = begin; j < end; j++) block_svs.push_back(contig_svs[j].get());
-            output_blocks.push_back({std::move(block_svs), chr_seq, chr_len});
-        }
+        for (const auto& sv : contig_svs) output_records.push_back({sv.get(), chr_seq, chr_len});
 	}
     free(seqnames);
     int sample_idx = imap[0];
-    const size_t UPDATE_WINDOW = 4 * config.threads;
-    size_t next_block = 0;
-    std::deque<std::future<void>> update_futures;
-    for (size_t b = 0; b < output_blocks.size(); b++) {
-        while (next_block < output_blocks.size() && next_block < b+UPDATE_WINDOW) {
-            output_block_t& block = output_blocks[next_block++];
-            update_futures.push_back(thread_pool.push([&block, in_vcf_header, out_vcf_header, sample_idx, reassign_evidence](int) {
-                for (sv_t* sv : block.svs) {
-                    if (!reassign_evidence || genotype_when_reassigning_evidence(sv)) update_record(in_vcf_header, out_vcf_header, sv, block.chr_seq, block.chr_len, sample_idx);
-                    update_hp_dosage_format(out_vcf_header, sv);
-                }
-            }));
-        }
-        update_futures.front().get();
-        update_futures.pop_front();
-        for (sv_t* sv : output_blocks[b].svs) {
-            if (bcf_write(out_vcf_file, out_vcf_header, sv->vcf_entry) != 0) throw std::runtime_error("Failed to write VCF record to " + out_vcf_fname);
-            bcf_destroy(sv->vcf_entry);
-            sv->vcf_entry = NULL;
-        }
-    }
-    thread_pool.stop(true);
-    if (bcf_idx_save(out_vcf_file) != 0) throw std::runtime_error("Failed to save VCF index " + out_vcf_index_fname);
+    writer.write_all(output_records.size(), [&](size_t i, vcf_lines_t& lines) {
+        const output_record_t& record = output_records[i];
+        sv_t* sv = record.sv;
+        if (!reassign_evidence || genotype_when_reassigning_evidence(sv)) update_record(in_vcf_header, out_vcf_header, sv, record.chr_seq, record.chr_len, sample_idx);
+        update_hp_dosage_format(out_vcf_header, sv);
+        lines.add(out_vcf_header, sv->vcf_entry);
+        bcf_destroy(sv->vcf_entry);
+        sv->vcf_entry = NULL;
+    });
+    writer.close_and_index();
     delete[] imap;
 
     bcf_hdr_destroy(out_vcf_header);
     bcf_hdr_destroy(in_vcf_header);
     bcf_close(in_vcf_file);
-    if (bcf_close(out_vcf_file) != 0) throw std::runtime_error("Failed to close " + out_vcf_fname);
     delete bam_pool;
 
-    sv_consensus_cache::cache().write();
+    if (sv_consensus_cache::cache().active()) workers.run_blocks(contig_map.size(), 1, [](size_t contig_id, size_t) { sv_consensus_cache::cache().write(contig_map.get_name(contig_id)); });
     exit_without_cleanup();
 }

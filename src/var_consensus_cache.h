@@ -127,20 +127,21 @@ public:
         if (!active()) return;
         auto& cache = records[contig];
         cache.id = contig_id;
-        auto& by_id = cache.by_id;
-        if (reading) {
-            std::string fname = std::to_string(contig_id) + ".tsv";
-            if (!existing_files.count(fname)) return;
-            std::ifstream in(directory+"/"+fname);
-            std::string line;
-            while (std::getline(in, line)) {
-                std::istringstream row(line);
-                std::string id; row >> id;
-                by_id[id].read(row);
-                if (!row) by_id.erase(id); // Older rows lack the trimmed seed lengths and must be recomputed.
-            }
-        } else {
-            for (auto* sv : svs) by_id.emplace(sv->id, record_t());
+        if (!reading) for (auto* sv : svs) cache.by_id.emplace(sv->id, record_t());
+    }
+    // Each contig has its own file, so that prepared contigs can be read and written in parallel.
+    void read(const std::string& contig) {
+        if (!active() || !reading) return;
+        auto& cache = records.at(contig);
+        std::string fname = std::to_string(cache.id) + ".tsv";
+        if (!existing_files.count(fname)) return;
+        std::ifstream in(directory+"/"+fname);
+        std::string line;
+        while (std::getline(in, line)) {
+            std::istringstream row(line);
+            std::string id; row >> id;
+            cache.by_id[id].read(row);
+            if (!row) cache.by_id.erase(id); // Older rows lack the trimmed seed lengths and must be recomputed.
         }
     }
     const record_t* find(sv_t* sv) const {
@@ -151,18 +152,17 @@ public:
     void save(sv_t* sv, record_t& record) {
         if (!reading) records.at(sv->chr).by_id.at(sv->id) = std::move(record);
     }
-    // Only the main thread writes, after all workers have finished.
-    void write() const {
+    // Called after all genotyping workers have finished.
+    void write(const std::string& contig) const {
         if (!active() || reading) return;
-        for (const auto& contig : records) {
-            std::ofstream out;
-            out << std::setprecision(std::numeric_limits<double>::max_digits10);
-            for (const auto& entry : contig.second.by_id) {
-                if (entry.second.builds.empty()) continue;
-                if (!out.is_open()) out.open(directory+"/"+std::to_string(contig.second.id)+".tsv");
-                out << entry.first;
-                entry.second.write(out);
-            }
+        const auto& cache = records.at(contig);
+        std::ofstream out;
+        out << std::setprecision(std::numeric_limits<double>::max_digits10);
+        for (const auto& entry : cache.by_id) {
+            if (entry.second.builds.empty()) continue;
+            if (!out.is_open()) out.open(directory+"/"+std::to_string(cache.id)+".tsv");
+            out << entry.first;
+            entry.second.write(out);
         }
     }
 };
